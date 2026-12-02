@@ -273,10 +273,10 @@
     "3197010223526": "2026-11-10T20:02:35.000000Z",
     "3197010283759": "2026-11-10T20:02:35.000000Z"
   },
-  "consecutiveFailures": 1,
+  "consecutiveFailures": 0,
   "alertedDown": false,
-  "lastSuccessAt": "2026-12-02T05:41:15Z",
-  "lastRenderedAt": 1796190070467,
+  "lastSuccessAt": "2026-12-02T06:09:00Z",
+  "lastRenderedAt": 1796191737457,
   "newestUS": "+1 478-887-0168",
   "newestUSCreatedAt": "2026-12-02T04:03:04.000000Z"
 }
