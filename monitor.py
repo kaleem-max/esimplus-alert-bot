@@ -279,6 +279,17 @@ def format_freshness(created_at_iso: str, now_utc: Optional[datetime] = None) ->
     return f"{days}d {rem_hours}h ago" if rem_hours else f"{days}d ago", hhmm
 
 
+PKT_TZ = timezone(timedelta(hours=5))
+
+
+def format_pkt_time(created_at_iso: str) -> str:
+    """Convert UTC ISO timestamp to 12-hour PKT string (e.g. '09:03 AM')."""
+    dt = parse_iso_utc(created_at_iso)
+    if dt is None:
+        return "??:??"
+    return dt.astimezone(PKT_TZ).strftime("%I:%M %p")
+
+
 def build_number_alert_payload(
     topic: str,
     num: PhoneNumber,
@@ -286,7 +297,8 @@ def build_number_alert_payload(
     now_utc: Optional[datetime] = None,
     is_test: bool = False,
 ) -> Dict[str, Any]:
-    freshness, hhmm = format_freshness(num.created_at, now_utc)
+    freshness, _ = format_freshness(num.created_at, now_utc)
+    pkt_time = format_pkt_time(num.created_at)
     national_digits = extract_national_digits(num.phone_number, cfg.dial_code)
     e164 = f"+{re.sub(r'[^0-9]', '', num.phone_number)}"
     prefix = "[TEST] " if is_test else ""
@@ -294,15 +306,10 @@ def build_number_alert_payload(
 
     return {
         "topic": topic,
-        "title": f"{prefix}NEW {cfg.code}: {num.friendly_phone_number}",
-        "message": (
-            f"Number: {num.friendly_phone_number}\n"
-            f"Country: {cfg.name} ({cfg.code})\n"
-            f"Freshness: Added {freshness} ({hhmm} UTC)\n"
-            f"Source: {num.source_route}"
-        ),
+        "title": f"{prefix}{num.friendly_phone_number}",
+        "message": f"{cfg.name} \u2022 Added {freshness} ({pkt_time} PKT)",
         "priority": cfg.priority,
-        "tags": [cfg.flag_tag, "zap"],
+        "tags": [cfg.flag_tag],
         "click": url,
         "actions": [
             {

@@ -103,11 +103,11 @@ class TestEsimMonitor(unittest.TestCase):
         now = datetime(2026, 12, 2, 4, 20, 4, tzinfo=timezone.utc)
         us = PhoneNumber("14788870168", "US", "united-states", "2026-12-02T04:03:04.000000Z", "+1 478-887-0168", "telnyx", "united-states")
         payload = build_number_alert_payload("dummy-topic", us, TARGET_COUNTRIES["united-states"], now_utc=now)
-        self.assertEqual(payload["title"], "NEW US: +1 478-887-0168")
+        self.assertEqual(payload["title"], "+1 478-887-0168")
         self.assertEqual(payload["priority"], 5)
-        self.assertEqual(payload["tags"], ["us", "zap"])
+        self.assertEqual(payload["tags"], ["us"])
         self.assertEqual(payload["click"], "https://esimplus.me/temporary-numbers/united-states/14788870168")
-        self.assertIn("Added 17m ago (04:03 UTC)", payload["message"])
+        self.assertEqual(payload["message"], "USA \u2022 Added 17m ago (09:03 AM PKT)")
         self.assertEqual(payload["actions"][0], {"action": "copy", "label": "Copy Local", "value": "4788870168"})
         self.assertEqual(payload["actions"][1], {"action": "copy", "label": "Copy Full", "value": "+14788870168"})
         self.assertEqual(
@@ -119,6 +119,9 @@ class TestEsimMonitor(unittest.TestCase):
                 "clear": False,
             },
         )
+        test_payload = build_number_alert_payload("dummy-topic", us, TARGET_COUNTRIES["united-states"], now_utc=now, is_test=True)
+        self.assertEqual(test_payload["title"], "[TEST] +1 478-887-0168")
+        self.assertEqual(test_payload["tags"], ["us"])
 
     def test_freshness_formatting(self):
         now = datetime(2026, 12, 2, 5, 5, 0, tzinfo=timezone.utc)
