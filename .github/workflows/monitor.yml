@@ -44,7 +44,7 @@ jobs:
           cache: "pip"
 
       - name: Install lightweight HTTP dependencies
-        run: pip install --no-cache-dir -r requirements.txt
+        run: pip install -r requirements.txt
 
       - name: Determine execution mode
         id: config

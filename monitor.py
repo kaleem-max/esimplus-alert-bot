@@ -658,12 +658,19 @@ def save_state(state_path: Path, state: Dict[str, Any]) -> None:
     os.replace(tmp_path, state_path)
 
 
-def prune_old_seen(seen: Dict[str, str], now_utc: Optional[datetime] = None) -> int:
-    """Remove seen entries older than SEEN_RETENTION_DAYS. Returns count removed."""
+def prune_old_seen(
+    seen: Dict[str, str],
+    now_utc: Optional[datetime] = None,
+    active_phones: Optional[set[str]] = None,
+) -> int:
+    """Remove seen entries older than SEEN_RETENTION_DAYS that are no longer live."""
     now = now_utc or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=SEEN_RETENTION_DAYS)
+    active = active_phones or set()
     to_delete = []
     for phone, created_iso in seen.items():
+        if phone in active:
+            continue
         dt = parse_iso_utc(created_iso)
         if dt is not None and dt < cutoff:
             to_delete.append(phone)
@@ -830,7 +837,7 @@ def process_results(
             if len(new_allowlisted) > 1:
                 time.sleep(0.35)
 
-    pruned = prune_old_seen(seen, now_utc=now_utc)
+    pruned = prune_old_seen(seen, now_utc=now_utc, active_phones=set(merged.keys()))
     if newly_seen_count > 0 or pruned > 0:
         state_dirty = True
 

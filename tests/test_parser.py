@@ -130,10 +130,11 @@ class TestEsimMonitor(unittest.TestCase):
         now = datetime(2026, 12, 2, 5, 0, 0, tzinfo=timezone.utc)
         old_iso = (now - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
         fresh_iso = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        seen = {"old": old_iso, "fresh": fresh_iso}
-        removed = prune_old_seen(seen, now_utc=now)
+        seen = {"old_inactive": old_iso, "old_still_live": old_iso, "fresh": fresh_iso}
+        removed = prune_old_seen(seen, now_utc=now, active_phones={"old_still_live", "fresh"})
         self.assertEqual(removed, 1)
-        self.assertNotIn("old", seen)
+        self.assertNotIn("old_inactive", seen)
+        self.assertIn("old_still_live", seen)
         self.assertIn("fresh", seen)
 
         with tempfile.TemporaryDirectory() as td:
