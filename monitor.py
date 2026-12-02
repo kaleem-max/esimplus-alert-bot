@@ -1,0 +1,1047 @@
+#!/usr/bin/env python3
+"""Zero-Latency eSIM Plus Temporary Number Alert Bot (Architecture B).
+
+Features:
+- Schema-resilient Next.js App Router RSC parser (captures all 101 numbers
+  including the featured #1 USA number excluded from the HTML card grid).
+- 3-tier fetcher: curl_cffi (Chrome TLS/H2) -> stdlib urllib -> clean Playwright SSR.
+- Parallel 7-route monitoring + 2.5s STALE Double-Tap ISR revalidation trick.
+- ISR-expiry-locked drop-window scheduler + single sweep + 24/7 daemon mode.
+- High-speed Android ntfy.sh alerts with Copy Local / Copy Full / Open Inbox actions.
+- Zero-spam first-run seeding, 14-day auto-pruning, and 5-failure health guard.
+- Strict secret hygiene: NTFY_TOPIC is read exclusively from env and never logged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from config import (
+    BASE_URL,
+    DROP_UTC_HOURS,
+    FAILURE_ALERT_THRESHOLD,
+    MONITORED_ROUTES,
+    NTFY_ENDPOINT,
+    RSC_HEADERS,
+    SEEN_RETENTION_DAYS,
+    STALE_DOUBLE_TAP_DELAY_SEC,
+    TARGET_BY_CODE,
+    TARGET_COUNTRIES,
+    CountryConfig,
+)
+
+# ---------------------------------------------------------------------------
+# Logging (strictly secret-safe)
+# ---------------------------------------------------------------------------
+
+def log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Data models & RSC Parser
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PhoneNumber:
+    phone_number: str
+    country_code: str
+    slug: str
+    created_at: str
+    friendly_phone_number: str
+    provider: str
+    source_route: str = "main"
+
+    @property
+    def deep_link(self) -> str:
+        return f"{BASE_URL}/temporary-numbers/{self.slug}/{self.phone_number}"
+
+
+@dataclass
+class FetchResult:
+    route_key: str
+    url: str
+    status: int
+    tier: str
+    bytes_len: int
+    elapsed_ms: int
+    cf_mitigated: Optional[str]
+    x_nextjs_cache: Optional[str]
+    rendered_at_ms: Optional[int]
+    numbers: List[PhoneNumber]
+    error: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == 200 and not self.cf_mitigated and len(self.numbers) > 0
+
+
+# Audited fast regex (~0.025 ms CPU in JS, <1 ms in Python)
+PRIMARY_NUM_RE = re.compile(
+    r'\{"provider":"([^"]+)","phoneNumber":"(\d+)","countryCode":"([^"]+)",'
+    r'"slug":"([^"]+)","description":(null|"[^"]*"),"createdAt":"([^"]+)",'
+    r'"friendlyPhoneNumber":"([^"]+)"\}'
+)
+
+NEXT_F_CHUNK_RE = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
+RENDERED_AT_RE = re.compile(r'"renderedAt":(\d{13})')
+
+
+def _reassemble_html_rsc(text: str) -> str:
+    """Unescape and join Next.js App Router self.__next_f.push chunks from SSR HTML."""
+    if "self.__next_f.push" not in text:
+        return text
+    parts: List[str] = []
+    for match in NEXT_F_CHUNK_RE.finditer(text):
+        try:
+            parts.append(json.loads('"' + match.group(1) + '"'))
+        except json.JSONDecodeError:
+            continue
+    return "".join(parts) if parts else text
+
+
+def _extract_balanced_json_objects(payload: str, anchor: str = '"phoneNumber"') -> List[Dict[str, Any]]:
+    """Key-order-independent fallback scanner for JSON objects containing anchor."""
+    objects: List[Dict[str, Any]] = []
+    pos = 0
+    n = len(payload)
+    while True:
+        idx = payload.find(anchor, pos)
+        if idx == -1:
+            break
+        # Walk backwards to nearest '{' (bounded search within 512 chars)
+        start = payload.rfind("{", max(0, idx - 512), idx)
+        if start == -1:
+            pos = idx + len(anchor)
+            continue
+        # Walk forwards balancing braces while respecting quoted strings
+        depth = 0
+        in_str = False
+        escaped = False
+        end = -1
+        limit = min(n, start + 2048)
+        for i in range(start, limit):
+            ch = payload[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+        if end != -1:
+            candidate = payload[start:end]
+            if '"createdAt"' in candidate:
+                try:
+                    obj = json.loads(candidate)
+                    if isinstance(obj, dict) and obj.get("phoneNumber") and obj.get("createdAt"):
+                        objects.append(obj)
+                except json.JSONDecodeError:
+                    pass
+            pos = end
+        else:
+            pos = idx + len(anchor)
+    return objects
+
+
+def parse_rsc_payload(raw_text: str, source_route: str = "main") -> Tuple[List[PhoneNumber], Optional[int], str]:
+    """Parse phone numbers and renderedAt from raw RSC Flight text or SSR HTML.
+
+    Returns: (unique_numbers, rendered_at_ms, parser_used)
+    """
+    payload = _reassemble_html_rsc(raw_text)
+    rendered_match = RENDERED_AT_RE.search(payload)
+    rendered_at_ms = int(rendered_match.group(1)) if rendered_match else None
+
+    seen_phones: set[str] = set()
+    numbers: List[PhoneNumber] = []
+
+    # Primary fast path
+    for m in PRIMARY_NUM_RE.finditer(payload):
+        phone = m.group(2)
+        if phone in seen_phones:
+            continue
+        seen_phones.add(phone)
+        numbers.append(
+            PhoneNumber(
+                provider=m.group(1),
+                phone_number=phone,
+                country_code=m.group(3).upper(),
+                slug=m.group(4).lower(),
+                created_at=m.group(6),
+                friendly_phone_number=m.group(7),
+                source_route=source_route,
+            )
+        )
+
+    if numbers:
+        return numbers, rendered_at_ms, "primary_regex"
+
+    # Resilience fallback if primary regex finds 0 matches on a large 200 OK body
+    if len(payload) > 20_000:
+        for obj in _extract_balanced_json_objects(payload):
+            phone = str(obj.get("phoneNumber", "")).strip()
+            created_at = str(obj.get("createdAt", "")).strip()
+            slug = str(obj.get("slug", "")).strip().lower()
+            cc = str(obj.get("countryCode", "")).strip().upper()
+            if not phone or not created_at or not slug or phone in seen_phones:
+                continue
+            seen_phones.add(phone)
+            numbers.append(
+                PhoneNumber(
+                    provider=str(obj.get("provider", "unknown")),
+                    phone_number=phone,
+                    country_code=cc,
+                    slug=slug,
+                    created_at=created_at,
+                    friendly_phone_number=str(obj.get("friendlyPhoneNumber") or f"+{phone}"),
+                    source_route=source_route,
+                )
+            )
+        if numbers:
+            log(f"WARN: Primary regex yielded 0 on {source_route}; fallback JSON scanner recovered {len(numbers)} numbers")
+            return numbers, rendered_at_ms, "fallback_json"
+
+    return [], rendered_at_ms, "none"
+
+
+# ---------------------------------------------------------------------------
+# Country Matching, Formatting & ntfy.sh Alerts
+# ---------------------------------------------------------------------------
+
+def match_target_country(num: PhoneNumber) -> Optional[Tuple[str, CountryConfig]]:
+    """Match strictly by exact slug or ISO-2 countryCode."""
+    if num.slug in TARGET_COUNTRIES:
+        return num.slug, TARGET_COUNTRIES[num.slug]
+    if num.country_code in TARGET_BY_CODE:
+        return TARGET_BY_CODE[num.country_code]
+    return None
+
+
+def extract_national_digits(phone_number: str, dial_code: str) -> str:
+    digits = re.sub(r"\D+", "", phone_number)
+    if dial_code and digits.startswith(dial_code) and len(digits) > len(dial_code):
+        return digits[len(dial_code):]
+    return digits
+
+
+def parse_iso_utc(iso_str: str) -> Optional[datetime]:
+    try:
+        cleaned = iso_str.replace("Z", "+00:00")
+        return datetime.fromisoformat(cleaned).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def format_freshness(created_at_iso: str, now_utc: Optional[datetime] = None) -> Tuple[str, str]:
+    """Return (relative_freshness, HH:MM) in UTC."""
+    now = now_utc or datetime.now(timezone.utc)
+    dt = parse_iso_utc(created_at_iso)
+    if dt is None:
+        return "unknown", "??:??"
+    hhmm = dt.strftime("%H:%M")
+    delta_sec = max(0, int((now - dt).total_seconds()))
+    if delta_sec < 60:
+        return "just now", hhmm
+    mins = delta_sec // 60
+    if mins < 60:
+        return f"{mins}m ago", hhmm
+    hours = mins // 60
+    rem_mins = mins % 60
+    if hours < 24:
+        return f"{hours}h {rem_mins}m ago" if rem_mins else f"{hours}h ago", hhmm
+    days = hours // 24
+    rem_hours = hours % 24
+    return f"{days}d {rem_hours}h ago" if rem_hours else f"{days}d ago", hhmm
+
+
+def build_number_alert_payload(
+    topic: str,
+    num: PhoneNumber,
+    cfg: CountryConfig,
+    now_utc: Optional[datetime] = None,
+    is_test: bool = False,
+) -> Dict[str, Any]:
+    freshness, hhmm = format_freshness(num.created_at, now_utc)
+    national_digits = extract_national_digits(num.phone_number, cfg.dial_code)
+    e164 = f"+{re.sub(r'[^0-9]', '', num.phone_number)}"
+    prefix = "[TEST] " if is_test else ""
+    url = num.deep_link
+
+    return {
+        "topic": topic,
+        "title": f"{prefix}NEW {cfg.name}: {num.friendly_phone_number}",
+        "message": (
+            f"Number: {num.friendly_phone_number}\n"
+            f"Country: {cfg.name} ({cfg.code})\n"
+            f"Freshness: Added {freshness} ({hhmm} UTC)\n"
+            f"Source: {num.source_route}"
+        ),
+        "priority": cfg.priority,
+        "tags": [cfg.flag_tag, "zap"],
+        "click": url,
+        "actions": [
+            {
+                "action": "copy",
+                "label": "Copy Local",
+                "value": national_digits,
+            },
+            {
+                "action": "copy",
+                "label": "Copy Full",
+                "value": e164,
+            },
+            {
+                "action": "view",
+                "label": "Open Inbox",
+                "url": url,
+                "clear": False,
+            },
+        ],
+    }
+
+
+def send_ntfy(payload: Dict[str, Any], dry_run: bool = False) -> bool:
+    """Publish JSON payload to root https://ntfy.sh/ endpoint. Never logs topic."""
+    title = payload.get("title", "")
+    priority = payload.get("priority", 3)
+    if dry_run:
+        log(f"[DRY-RUN] Would send ntfy (priority={priority}): {title}")
+        return True
+
+    data = json.dumps(payload).encode("utf-8")
+    for attempt in range(1, 4):
+        req = urllib.request.Request(
+            NTFY_ENDPOINT,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                status = resp.status
+                if 200 <= status < 300:
+                    log(f"ntfy.sh HTTP {status} (priority={priority}): {title}")
+                    return True
+                log(f"WARN: ntfy.sh HTTP {status} on attempt {attempt}: {title}")
+        except urllib.error.HTTPError as e:
+            log(f"WARN: ntfy.sh HTTPError {e.code} on attempt {attempt}: {title}")
+        except Exception as e:
+            log(f"WARN: ntfy.sh network error on attempt {attempt} ({type(e).__name__}): {title}")
+        if attempt < 3:
+            time.sleep(attempt)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 3-Tier Clean Fetcher (curl_cffi -> urllib -> Playwright SSR)
+# ---------------------------------------------------------------------------
+
+class MultiTierFetcher:
+    """Fetches esimplus.me RSC payloads using fast HTTP tiers with clean SSR fallback."""
+
+    def __init__(self, allow_playwright: bool = True) -> None:
+        self.allow_playwright = allow_playwright
+        self.active_tier: str = "tier1_curl_cffi"
+        self._curl_cffi_available = False
+        try:
+            import curl_cffi.requests  # type: ignore # noqa: F401
+            self._curl_cffi_available = True
+        except ImportError:
+            self.active_tier = "tier2_urllib"
+            log("INFO: curl_cffi not installed; starting on tier2_urllib")
+
+    def _fetch_tier1_curl_cffi(self, route_key: str, path: str) -> FetchResult:
+        from curl_cffi import requests as cf_requests  # type: ignore
+
+        url = f"{BASE_URL}{path}?_rsc"
+        t0 = time.perf_counter()
+        try:
+            with cf_requests.Session(impersonate="chrome") as sess:
+                resp = sess.get(url, headers=RSC_HEADERS, allow_redirects=False, timeout=15)
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            text = resp.text or ""
+            cf_mit = resp.headers.get("cf-mitigated")
+            x_cache = resp.headers.get("x-nextjs-cache")
+            nums, rendered_at, _ = (
+                parse_rsc_payload(text, route_key) if resp.status_code == 200 and not cf_mit else ([], None, "none")
+            )
+            return FetchResult(
+                route_key=route_key,
+                url=url,
+                status=resp.status_code,
+                tier="tier1_curl_cffi",
+                bytes_len=len(text),
+                elapsed_ms=elapsed,
+                cf_mitigated=cf_mit,
+                x_nextjs_cache=x_cache,
+                rendered_at_ms=rendered_at,
+                numbers=nums,
+            )
+        except Exception as e:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return FetchResult(
+                route_key=route_key,
+                url=url,
+                status=0,
+                tier="tier1_curl_cffi",
+                bytes_len=0,
+                elapsed_ms=elapsed,
+                cf_mitigated=None,
+                x_nextjs_cache=None,
+                rendered_at_ms=None,
+                numbers=[],
+                error=f"{type(e).__name__}: {e}",
+            )
+
+    def _fetch_tier2_urllib(self, route_key: str, path: str) -> FetchResult:
+        url = f"{BASE_URL}{path}?_rsc"
+        t0 = time.perf_counter()
+        req = urllib.request.Request(url, headers=RSC_HEADERS, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+                elapsed = int((time.perf_counter() - t0) * 1000)
+                text = raw.decode("utf-8", errors="replace")
+                cf_mit = resp.headers.get("cf-mitigated")
+                x_cache = resp.headers.get("x-nextjs-cache")
+                nums, rendered_at, _ = (
+                    parse_rsc_payload(text, route_key) if resp.status == 200 and not cf_mit else ([], None, "none")
+                )
+                return FetchResult(
+                    route_key=route_key,
+                    url=url,
+                    status=resp.status,
+                    tier="tier2_urllib",
+                    bytes_len=len(text),
+                    elapsed_ms=elapsed,
+                    cf_mitigated=cf_mit,
+                    x_nextjs_cache=x_cache,
+                    rendered_at_ms=rendered_at,
+                    numbers=nums,
+                )
+        except urllib.error.HTTPError as e:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            cf_mit = e.headers.get("cf-mitigated") if e.headers else None
+            return FetchResult(
+                route_key=route_key,
+                url=url,
+                status=e.code,
+                tier="tier2_urllib",
+                bytes_len=0,
+                elapsed_ms=elapsed,
+                cf_mitigated=cf_mit,
+                x_nextjs_cache=None,
+                rendered_at_ms=None,
+                numbers=[],
+                error=f"HTTPError {e.code}",
+            )
+        except Exception as e:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return FetchResult(
+                route_key=route_key,
+                url=url,
+                status=0,
+                tier="tier2_urllib",
+                bytes_len=0,
+                elapsed_ms=elapsed,
+                cf_mitigated=None,
+                x_nextjs_cache=None,
+                rendered_at_ms=None,
+                numbers=[],
+                error=f"{type(e).__name__}: {e}",
+            )
+
+    def _fetch_tier3_playwright_ssr(self, route_key: str, path: str) -> FetchResult:
+        """Clean headless Chromium SSR document load (never solves/waits out challenges)."""
+        url = f"{BASE_URL}{path}"
+        t0 = time.perf_counter()
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore
+        except ImportError:
+            return FetchResult(
+                route_key=route_key,
+                url=url,
+                status=0,
+                tier="tier3_playwright",
+                bytes_len=0,
+                elapsed_ms=0,
+                cf_mitigated=None,
+                x_nextjs_cache=None,
+                rendered_at_ms=None,
+                numbers=[],
+                error="playwright not installed",
+            )
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                context = browser.new_context(user_agent=RSC_HEADERS["User-Agent"])
+                page = context.new_page()
+
+                def _route_filter(route: Any) -> None:
+                    req = route.request
+                    if req.resource_type == "document" and "esimplus.me" in req.url:
+                        route.continue_()
+                    else:
+                        route.abort()
+
+                page.route("**/*", _route_filter)
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                elapsed = int((time.perf_counter() - t0) * 1000)
+
+                if resp is None:
+                    browser.close()
+                    return FetchResult(
+                        route_key=route_key, url=url, status=0, tier="tier3_playwright",
+                        bytes_len=0, elapsed_ms=elapsed, cf_mitigated=None,
+                        x_nextjs_cache=None, rendered_at_ms=None, numbers=[],
+                        error="empty navigation response",
+                    )
+
+                status = resp.status
+                cf_mit = resp.headers.get("cf-mitigated")
+                x_cache = resp.headers.get("x-nextjs-cache")
+                html = resp.text() if status == 200 and not cf_mit else ""
+                browser.close()
+
+                if status != 200 or cf_mit or "<title>Just a moment...</title>" in html:
+                    return FetchResult(
+                        route_key=route_key, url=url, status=status, tier="tier3_playwright",
+                        bytes_len=len(html), elapsed_ms=elapsed,
+                        cf_mitigated=cf_mit or ("challenge" if "<title>Just a moment...</title>" in html else None),
+                        x_nextjs_cache=x_cache, rendered_at_ms=None, numbers=[],
+                        error="Blocked or gated by anti-bot challenge",
+                    )
+
+                nums, rendered_at, _ = parse_rsc_payload(html, route_key)
+                return FetchResult(
+                    route_key=route_key,
+                    url=url,
+                    status=status,
+                    tier="tier3_playwright",
+                    bytes_len=len(html),
+                    elapsed_ms=elapsed,
+                    cf_mitigated=None,
+                    x_nextjs_cache=x_cache,
+                    rendered_at_ms=rendered_at,
+                    numbers=nums,
+                )
+        except Exception as e:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return FetchResult(
+                route_key=route_key,
+                url=url,
+                status=0,
+                tier="tier3_playwright",
+                bytes_len=0,
+                elapsed_ms=elapsed,
+                cf_mitigated=None,
+                x_nextjs_cache=None,
+                rendered_at_ms=None,
+                numbers=[],
+                error=f"{type(e).__name__}: {e}",
+            )
+
+    def _run_tier(self, tier: str, route_key: str, path: str) -> FetchResult:
+        if tier == "tier1_curl_cffi" and self._curl_cffi_available:
+            return self._fetch_tier1_curl_cffi(route_key, path)
+        if tier == "tier2_urllib":
+            return self._fetch_tier2_urllib(route_key, path)
+        if tier == "tier3_playwright" and self.allow_playwright:
+            return self._fetch_tier3_playwright_ssr(route_key, path)
+        return self._fetch_tier2_urllib(route_key, path)
+
+    def fetch_route(self, route_key: str, path: str, stale_double_tap: bool = True) -> FetchResult:
+        """Fetch a single route with automatic tier failover and 2.5s STALE Double-Tap."""
+        tier_order = []
+        if self._curl_cffi_available:
+            tier_order.append("tier1_curl_cffi")
+        tier_order.append("tier2_urllib")
+        if self.allow_playwright:
+            tier_order.append("tier3_playwright")
+
+        # Try active tier first, then remaining tiers in order
+        ordered = [self.active_tier] + [t for t in tier_order if t != self.active_tier]
+        last_res: Optional[FetchResult] = None
+
+        for tier in ordered:
+            res = self._run_tier(tier, route_key, path)
+            last_res = res
+            if res.ok:
+                if tier != self.active_tier:
+                    log(f"Switched active fetch tier -> {tier}")
+                    self.active_tier = tier
+                # STALE Double-Tap: capture newly regenerated HIT 2.5s later
+                if stale_double_tap and (res.x_nextjs_cache or "").upper() == "STALE":
+                    log(f"[{route_key}] x-nextjs-cache=STALE ({res.tier}); double-tapping in {STALE_DOUBLE_TAP_DELAY_SEC}s...")
+                    time.sleep(STALE_DOUBLE_TAP_DELAY_SEC)
+                    res2 = self._run_tier(tier, route_key, path)
+                    if res2.ok:
+                        log(
+                            f"[{route_key}] Double-tap => HTTP {res2.status} cache={res2.x_nextjs_cache} "
+                            f"nums={len(res2.numbers)} renderedAt={res2.rendered_at_ms}"
+                        )
+                        return res2
+                return res
+            log(
+                f"WARN: [{route_key}] {tier} failed => HTTP {res.status} "
+                f"cf-mitigated={res.cf_mitigated} nums={len(res.numbers)} err={res.error}"
+            )
+
+        assert last_res is not None
+        return last_res
+
+
+# ---------------------------------------------------------------------------
+# State Persistence & Deduplication
+# ---------------------------------------------------------------------------
+
+def load_state(state_path: Path) -> Dict[str, Any]:
+    if not state_path.exists():
+        return {
+            "seen": {},
+            "consecutiveFailures": 0,
+            "alertedDown": False,
+            "lastSuccessAt": None,
+            "lastRenderedAt": None,
+        }
+    with state_path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    data.setdefault("seen", {})
+    data.setdefault("consecutiveFailures", 0)
+    data.setdefault("alertedDown", False)
+    data.setdefault("lastSuccessAt", None)
+    data.setdefault("lastRenderedAt", None)
+    return data
+
+
+def save_state(state_path: Path, state: Dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=False)
+        f.write("\n")
+    os.replace(tmp_path, state_path)
+
+
+def prune_old_seen(seen: Dict[str, str], now_utc: Optional[datetime] = None) -> int:
+    """Remove seen entries older than SEEN_RETENTION_DAYS. Returns count removed."""
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=SEEN_RETENTION_DAYS)
+    to_delete = []
+    for phone, created_iso in seen.items():
+        dt = parse_iso_utc(created_iso)
+        if dt is not None and dt < cutoff:
+            to_delete.append(phone)
+    for phone in to_delete:
+        del seen[phone]
+    return len(to_delete)
+
+
+def merge_numbers(results: List[FetchResult]) -> Dict[str, PhoneNumber]:
+    """Merge numbers across routes by phoneNumber, keeping earliest known createdAt."""
+    merged: Dict[str, PhoneNumber] = {}
+    for res in results:
+        if not res.ok:
+            continue
+        for num in res.numbers:
+            existing = merged.get(num.phone_number)
+            if existing is None:
+                merged[num.phone_number] = num
+            else:
+                # Keep earliest createdAt; prefer specific country route label when newer discovered there
+                if num.created_at < existing.created_at:
+                    merged[num.phone_number] = num
+                elif existing.source_route == "main" and num.source_route != "main":
+                    existing.source_route = num.source_route
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Core Sweep Processing & Alerts
+# ---------------------------------------------------------------------------
+
+def process_results(
+    results: List[FetchResult],
+    state: Dict[str, Any],
+    state_path: Path,
+    topic: str,
+    active_tier: str,
+    dry_run: bool = False,
+) -> Tuple[bool, Dict[str, PhoneNumber]]:
+    """Process one batch of FetchResults, send alerts, update state when needed.
+
+    Returns: (state_modified, merged_numbers)
+    """
+    now_utc = datetime.now(timezone.utc)
+    ok_results = [r for r in results if r.ok]
+    state_dirty = False
+
+    if not ok_results:
+        state["consecutiveFailures"] = int(state.get("consecutiveFailures", 0)) + 1
+        sample = results[0] if results else None
+        status_info = f"HTTP {sample.status} (cf-mitigated={sample.cf_mitigated}, tier={sample.tier})" if sample else "no routes"
+        log(f"ERROR: All {len(results)} routes failed! consecutiveFailures={state['consecutiveFailures']} | {status_info}")
+        state_dirty = True
+
+        if state["consecutiveFailures"] >= FAILURE_ALERT_THRESHOLD and not state.get("alertedDown", False):
+            send_ntfy(
+                {
+                    "topic": topic,
+                    "title": "eSIM Bot Alert: Fetch Blocked/Failing",
+                    "message": (
+                        f"All monitored endpoints failed {state['consecutiveFailures']} consecutive cycles.\n"
+                        f"Last error: {status_info}\n"
+                        f"Checked at: {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+                    ),
+                    "priority": 3,
+                    "tags": ["warning", "rotating_light"],
+                },
+                dry_run=dry_run,
+            )
+            state["alertedDown"] = True
+
+        if state_dirty and not dry_run:
+            save_state(state_path, state)
+        return state_dirty, {}
+
+    # At least one route succeeded
+    merged = merge_numbers(ok_results)
+    max_rendered = max((r.rendered_at_ms for r in ok_results if r.rendered_at_ms), default=None)
+
+    # Recovery notification
+    if state.get("alertedDown", False):
+        send_ntfy(
+            {
+                "topic": topic,
+                "title": "eSIM Bot Recovered",
+                "message": (
+                    f"Monitoring recovered after {state.get('consecutiveFailures', 0)} failed cycles.\n"
+                    f"Active tier: {active_tier}\n"
+                    f"Numbers visible: {len(merged)}"
+                ),
+                "priority": 3,
+                "tags": ["white_check_mark"],
+            },
+            dry_run=dry_run,
+        )
+        state["alertedDown"] = False
+        state["consecutiveFailures"] = 0
+        state_dirty = True
+    elif state.get("consecutiveFailures", 0) > 0:
+        state["consecutiveFailures"] = 0
+        state_dirty = True
+
+    seen: Dict[str, str] = state["seen"]
+
+    # First-run zero-spam seeding
+    if len(seen) == 0:
+        for phone, num in merged.items():
+            seen[phone] = num.created_at
+
+        us_nums = sorted(
+            [n for n in merged.values() if n.country_code == "US" or n.slug == "united-states"],
+            key=lambda n: n.created_at,
+            reverse=True,
+        )
+        newest_us_str = "none visible"
+        if us_nums:
+            fresh, hhmm = format_freshness(us_nums[0].created_at, now_utc)
+            newest_us_str = f"{us_nums[0].friendly_phone_number} (added {fresh}, {hhmm} UTC)"
+
+        arch_label = "GitHub Actions Python Engine" if os.environ.get("GITHUB_ACTIONS") == "true" else "Local/Daemon Python Engine"
+        send_ntfy(
+            {
+                "topic": topic,
+                "title": "eSIM Bot Armed & Monitoring",
+                "message": (
+                    f"Architecture: {arch_label}\n"
+                    f"Active Fetch Tier: {active_tier}\n"
+                    f"Seeded Numbers: {len(seen)} (zero spam)\n"
+                    f"Newest US: {newest_us_str}"
+                ),
+                "priority": 3,
+                "tags": ["white_check_mark", "satellite"],
+            },
+            dry_run=dry_run,
+        )
+        state["lastSuccessAt"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if max_rendered:
+            state["lastRenderedAt"] = max_rendered
+        if not dry_run:
+            save_state(state_path, state)
+        log(f"Seeded {len(seen)} numbers on first run. Newest US: {newest_us_str}")
+        return True, merged
+
+    # Detect newly added numbers
+    new_allowlisted: List[Tuple[PhoneNumber, CountryConfig]] = []
+    newly_seen_count = 0
+
+    for phone, num in merged.items():
+        if phone not in seen:
+            seen[phone] = num.created_at
+            newly_seen_count += 1
+            matched = match_target_country(num)
+            if matched is not None:
+                _, cfg = matched
+                new_allowlisted.append((num, cfg))
+
+    # Dispatch oldest-to-newest so absolute newest sits at top of Android notification shade
+    if new_allowlisted:
+        new_allowlisted.sort(key=lambda pair: pair[0].created_at)
+        log(f"NEW ALLOWLISTED DROPS DETECTED: {len(new_allowlisted)}")
+        for num, cfg in new_allowlisted:
+            payload = build_number_alert_payload(topic, num, cfg, now_utc=now_utc, is_test=False)
+            send_ntfy(payload, dry_run=dry_run)
+            if len(new_allowlisted) > 1:
+                time.sleep(0.35)
+
+    pruned = prune_old_seen(seen, now_utc=now_utc)
+    if newly_seen_count > 0 or pruned > 0:
+        state_dirty = True
+
+    if state_dirty:
+        state["lastSuccessAt"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if max_rendered:
+            state["lastRenderedAt"] = max_rendered
+        if not dry_run:
+            save_state(state_path, state)
+        log(f"State updated: +{newly_seen_count} seen, -{pruned} pruned, total={len(seen)}")
+
+    return state_dirty, merged
+
+
+def send_live_test_alert(merged: Dict[str, PhoneNumber], topic: str, dry_run: bool = False) -> bool:
+    """Send 1 realistic [TEST] 3-button alert using the current live newest US number."""
+    us_nums = sorted(
+        [n for n in merged.values() if n.country_code == "US" or n.slug == "united-states"],
+        key=lambda n: n.created_at,
+        reverse=True,
+    )
+    if not us_nums:
+        log("WARN: Cannot send test alert — no US number in live response")
+        return False
+    newest_us = us_nums[0]
+    cfg = TARGET_COUNTRIES["united-states"]
+    payload = build_number_alert_payload(topic, newest_us, cfg, is_test=True)
+    return send_ntfy(payload, dry_run=dry_run)
+
+
+# ---------------------------------------------------------------------------
+# Sweep & Scheduling Modes
+# ---------------------------------------------------------------------------
+
+def run_parallel_sweep(
+    fetcher: MultiTierFetcher,
+    routes: List[Tuple[str, str, bool]],
+) -> List[FetchResult]:
+    """Fetch selected routes in parallel (max 4 workers for polite concurrency)."""
+    results: List[FetchResult] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(routes))) as pool:
+        future_map = {
+            pool.submit(fetcher.fetch_route, key, path, True): key
+            for key, path, _ in routes
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            res = fut.result()
+            results.append(res)
+            if res.ok:
+                log(
+                    f"[{res.route_key:<14}] HTTP {res.status} ({res.tier}) | "
+                    f"{res.bytes_len}B | {res.elapsed_ms}ms | cache={res.x_nextjs_cache} | "
+                    f"nums={len(res.numbers)} | renderedAt={res.rendered_at_ms}"
+                )
+    return results
+
+
+def compute_next_poll_ts(res: FetchResult, is_core: bool, now_ts: float) -> float:
+    """Lock next poll tightly to Next.js 60s ISR expiry (`renderedAt + 61.5s`)."""
+    jitter = random.uniform(-1.5, 1.5) if is_core else random.uniform(2.0, 14.0)
+    if res.ok and res.rendered_at_ms:
+        isr_expiry = (res.rendered_at_ms / 1000.0) + (61.5 if is_core else 64.0) + jitter
+        min_wait = 15.0 if is_core else 45.0
+        max_wait = 68.0 if is_core else 95.0
+        return max(now_ts + min_wait, min(isr_expiry, now_ts + max_wait))
+    return now_ts + (45.0 if is_core else 75.0) + random.uniform(0, 5.0)
+
+
+def run_drop_window(
+    fetcher: MultiTierFetcher,
+    state: Dict[str, Any],
+    state_path: Path,
+    topic: str,
+    duration_minutes: float,
+    dry_run: bool = False,
+    send_test: bool = False,
+) -> None:
+    """Run ISR-expiry-locked polling loop for `duration_minutes`."""
+    start_ts = time.time()
+    deadline = start_ts + (duration_minutes * 60.0)
+    log(f"Starting drop-window loop for {duration_minutes:.1f} min across {len(MONITORED_ROUTES)} routes...")
+
+    # Initial full sweep
+    results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
+    _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+
+    if send_test and merged:
+        send_live_test_alert(merged, topic, dry_run=dry_run)
+
+    now_ts = time.time()
+    by_key = {r.route_key: r for r in results}
+    schedule: Dict[str, float] = {}
+    for key, _, is_core in MONITORED_ROUTES:
+        res = by_key.get(key)
+        schedule[key] = compute_next_poll_ts(res, is_core, now_ts) if res else now_ts + 60.0
+
+    route_lookup = {key: (path, is_core) for key, path, is_core in MONITORED_ROUTES}
+
+    cycle = 1
+    while time.time() < deadline:
+        now_ts = time.time()
+        next_due = min(schedule.values())
+        sleep_sec = next_due - now_ts
+        if sleep_sec > 0:
+            remaining = deadline - now_ts
+            if remaining <= 2.0:
+                break
+            time.sleep(min(sleep_sec, remaining))
+
+        now_ts = time.time()
+        if now_ts >= deadline:
+            break
+
+        # Gather all routes due within the next 3 seconds to batch cleanly
+        due_routes = [
+            (key, route_lookup[key][0], route_lookup[key][1])
+            for key, ts in schedule.items()
+            if ts <= now_ts + 3.0
+        ]
+        if not due_routes:
+            continue
+
+        cycle += 1
+        cycle_results = run_parallel_sweep(fetcher, due_routes)
+        process_results(cycle_results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+
+        post_ts = time.time()
+        for res in cycle_results:
+            _, is_core = route_lookup[res.route_key]
+            schedule[res.route_key] = compute_next_poll_ts(res, is_core, post_ts)
+
+    elapsed_min = (time.time() - start_ts) / 60.0
+    log(f"Drop-window loop completed cleanly after {elapsed_min:.1f} min ({cycle} cycles).")
+
+
+def run_daemon(
+    fetcher: MultiTierFetcher,
+    state: Dict[str, Any],
+    state_path: Path,
+    topic: str,
+    dry_run: bool = False,
+) -> None:
+    """Continuous 24/7 mode for local PC, Oracle VM, or Android Termux."""
+    log("Starting 24/7 daemon mode (drop-window precision at 00/04/08/12/16/20 UTC, 10m heartbeat off-hours)...")
+    while True:
+        now_utc = datetime.now(timezone.utc)
+        if now_utc.hour in DROP_UTC_HOURS and now_utc.minute < 40:
+            remaining_min = max(2.0, 40.0 - now_utc.minute)
+            run_drop_window(fetcher, state, state_path, topic, duration_minutes=remaining_min, dry_run=dry_run)
+        else:
+            results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
+            process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+            # Sleep until next 10-minute mark or upcoming drop hour :00
+            now_utc = datetime.now(timezone.utc)
+            next_hour = (now_utc.hour + 1) % 24
+            if next_hour in DROP_UTC_HOURS and now_utc.minute >= 50:
+                sleep_sec = max(10, (60 - now_utc.minute) * 60 - now_utc.second)
+            else:
+                sleep_sec = 600
+            log(f"Off-hour heartbeat complete; sleeping {sleep_sec}s...")
+            time.sleep(sleep_sec)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="eSIM Plus Temporary Numbers Alert Monitor")
+    parser.add_argument("--mode", choices=["single", "drop-window", "daemon"], default="single")
+    parser.add_argument("--duration-minutes", type=float, default=42.0, help="Duration for drop-window mode")
+    parser.add_argument("--state-file", type=str, default="state/seen.json", help="Path to persistent JSON state")
+    parser.add_argument("--send-test-alert", action="store_true", help="Send one realistic [TEST] US alert")
+    parser.add_argument("--dry-run", action="store_true", help="Fetch & parse without sending alerts or saving state")
+    parser.add_argument("--no-playwright", action="store_true", help="Disable Tier 3 Playwright fallback")
+    parser.add_argument("--probe-only", action="store_true", help="Quick 1-route HTTP tier probe (exit 0 if HTTP works, 42 if Playwright needed)")
+    args = parser.parse_args()
+
+    if args.probe_only:
+        probe_fetcher = MultiTierFetcher(allow_playwright=False)
+        res = probe_fetcher.fetch_route("main", "/temporary-numbers", stale_double_tap=False)
+        if res.ok:
+            log(f"Probe OK via {res.tier}: HTTP {res.status} ({len(res.numbers)} numbers, {res.elapsed_ms}ms)")
+            return 0
+        log(f"Probe HTTP tiers blocked/failed (HTTP {res.status}, cf-mitigated={res.cf_mitigated}); Playwright fallback needed.")
+        return 42
+
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic and not args.dry_run:
+        log("ERROR: NTFY_TOPIC environment variable is not set.")
+        return 1
+
+    state_path = Path(args.state_file)
+    state = load_state(state_path)
+    fetcher = MultiTierFetcher(allow_playwright=not args.no_playwright)
+
+    if args.mode == "single":
+        results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
+        _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=args.dry_run)
+        if args.send_test_alert:
+            ok = send_live_test_alert(merged, topic, dry_run=args.dry_run)
+            if not ok:
+                return 1
+        return 0 if any(r.ok for r in results) else 2
+
+    if args.mode == "drop-window":
+        run_drop_window(
+            fetcher=fetcher,
+            state=state,
+            state_path=state_path,
+            topic=topic,
+            duration_minutes=args.duration_minutes,
+            dry_run=args.dry_run,
+            send_test=args.send_test_alert,
+        )
+        return 0
+
+    run_daemon(fetcher=fetcher, state=state, state_path=state_path, topic=topic, dry_run=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

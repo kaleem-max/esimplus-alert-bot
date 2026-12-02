@@ -1,0 +1,120 @@
+name: eSIM Plus Temporary Number Monitor
+
+on:
+  schedule:
+    # 1. Pre-Drop Window Launch (beats GitHub 5-12 min cron jitter; runs 42m locked on ISR expiry)
+    - cron: "55 23,3,7,11,15,19 * * *"
+    # 2. Off-Hour Safety Heartbeat (catches any unscheduled drops)
+    - cron: "25 1,2,3,5,6,7,9,10,11,13,14,15,17,18,19,21,22,23 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode (single sweep or 42-min drop-window loop)"
+        required: true
+        default: "single"
+        type: choice
+        options:
+          - single
+          - drop-window
+      send_test_alert:
+        description: "Send one realistic [TEST] 3-button alert using current live newest US number"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: esim-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install lightweight HTTP dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Determine execution mode
+        id: config
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+            if [ "${{ inputs.send_test_alert }}" = "true" ]; then
+              echo "test_flag=--send-test-alert" >> "$GITHUB_OUTPUT"
+            else
+              echo "test_flag=" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "${{ github.event.schedule }}" = "55 23,3,7,11,15,19 * * *" ]; then
+            echo "mode=drop-window" >> "$GITHUB_OUTPUT"
+            echo "test_flag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=single" >> "$GITHUB_OUTPUT"
+            echo "test_flag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Probe fast HTTP tiers (Tier 1 curl_cffi / Tier 2 urllib)
+        id: probe
+        shell: bash
+        run: |
+          set +e
+          python monitor.py --probe-only
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "need_playwright=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need_playwright=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore Playwright Chromium cache (lazy fallback only)
+        if: steps.probe.outputs.need_playwright == 'true'
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-v1
+
+      - name: Install Playwright Chromium (only when HTTP tiers fail)
+        if: steps.probe.outputs.need_playwright == 'true'
+        run: |
+          pip install --no-cache-dir playwright
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install chromium
+          fi
+          playwright install-deps chromium
+
+      - name: Run eSIM Plus Monitor (${{ steps.config.outputs.mode }})
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          python monitor.py \
+            --mode "${{ steps.config.outputs.mode }}" \
+            --duration-minutes 42 \
+            ${{ steps.config.outputs.test_flag }}
+
+      - name: Commit updated state (only when changed)
+        if: always()
+        shell: bash
+        run: |
+          if git diff --quiet state/seen.json; then
+            echo "No state changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/seen.json
+          git commit -m "chore(state): update seen numbers [skip ci]"
+          git pull --rebase origin main
+          git push origin main
