@@ -8,7 +8,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from config import TARGET_COUNTRIES
+from config import (
+    MAX_ALERT_AGE_HOURS,
+    MAX_ALERTS_PER_SWEEP,
+    SEEN_RETENTION_DAYS,
+    TARGET_COUNTRIES,
+)
 from monitor import (
     FetchResult,
     MultiTierFetcher,
@@ -18,11 +23,12 @@ from monitor import (
     extract_national_digits,
     format_freshness,
     is_burned_ip,
+    is_fresh_for_alert,
     load_state,
     match_target_country,
     parse_rsc_payload,
     process_results,
-    prune_old_seen,
+    prune_seen,
     redact_secrets,
     run_drop_window,
     run_single_mode,
@@ -111,9 +117,9 @@ class TestEsimMonitor(unittest.TestCase):
         now = datetime(2026, 12, 2, 4, 20, 4, tzinfo=timezone.utc)
         us = PhoneNumber("14788870168", "US", "united-states", "2026-12-02T04:03:04.000000Z", "+1 478-887-0168", "telnyx", "united-states")
         payload = build_number_alert_payload("dummy-topic", us, TARGET_COUNTRIES["united-states"], now_utc=now)
-        self.assertEqual(payload["title"], "+1 478-887-0168")
+        self.assertEqual(payload["title"], "\U0001f1fa\U0001f1f8 +1 478-887-0168")
         self.assertEqual(payload["priority"], 5)
-        self.assertEqual(payload["tags"], ["us"])
+        self.assertNotIn("tags", payload)
         self.assertEqual(payload["click"], "https://esimplus.me/temporary-numbers/united-states/14788870168")
         self.assertEqual(payload["message"], "USA \u2022 Added 17m ago (09:03 AM PKT)")
         self.assertEqual(payload["actions"][0], {"action": "copy", "label": "Copy Local", "value": "4788870168"})
@@ -128,8 +134,21 @@ class TestEsimMonitor(unittest.TestCase):
             },
         )
         test_payload = build_number_alert_payload("dummy-topic", us, TARGET_COUNTRIES["united-states"], now_utc=now, is_test=True)
-        self.assertEqual(test_payload["title"], "[TEST] +1 478-887-0168")
-        self.assertEqual(test_payload["tags"], ["us"])
+        self.assertEqual(test_payload["title"], "[TEST] \U0001f1fa\U0001f1f8 +1 478-887-0168")
+        self.assertNotIn("tags", test_payload)
+
+    def test_unicode_flags_usa_and_canada_without_tags(self):
+        now = datetime(2026, 12, 2, 4, 20, 4, tzinfo=timezone.utc)
+        ca = PhoneNumber("12899046551", "CA", "canada", "2026-12-02T04:03:04.000000Z", "+1 289-904-6551", "telnyx", "canada")
+        ca_payload = build_number_alert_payload("dummy-topic", ca, TARGET_COUNTRIES["canada"], now_utc=now)
+        self.assertEqual(ca_payload["title"], "\U0001f1e8\U0001f1e6 +1 289-904-6551")
+        self.assertEqual(ca_payload["priority"], 4)
+        self.assertNotIn("tags", ca_payload)
+        self.assertEqual(ca_payload["message"], "Canada \u2022 Added 17m ago (09:03 AM PKT)")
+
+        # Every allowlisted country must carry a non-empty Unicode flag emoji
+        for slug, cfg in TARGET_COUNTRIES.items():
+            self.assertTrue(cfg.flag_emoji, f"Missing flag_emoji for {slug}")
 
     def test_freshness_formatting(self):
         now = datetime(2026, 12, 2, 5, 5, 0, tzinfo=timezone.utc)
@@ -137,16 +156,134 @@ class TestEsimMonitor(unittest.TestCase):
         self.assertEqual(format_freshness("2026-12-02T05:01:00Z", now)[0], "4m ago")
         self.assertEqual(format_freshness("2026-12-02T04:03:00Z", now)[0], "1h 2m ago")
 
-    def test_14_day_pruning_and_failure_health_guard(self):
+    def test_freshness_gate_skips_old_and_unparseable_and_dedups_immediately(self):
+        self.assertEqual(MAX_ALERT_AGE_HOURS, 6)
+        now = datetime(2026, 12, 2, 8, 5, 0, tzinfo=timezone.utc)
+        old_14d = (now - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_29d = (now - timedelta(days=29, hours=16)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertFalse(is_fresh_for_alert(old_14d, now_utc=now))
+        self.assertFalse(is_fresh_for_alert(old_29d, now_utc=now))
+        self.assertFalse(is_fresh_for_alert("not-a-timestamp", now_utc=now))
+        self.assertFalse(is_fresh_for_alert("", now_utc=now))
+
+        nums = [
+            PhoneNumber("12527012133", "US", "united-states", old_14d, "+1 252-701-2133", "telnyx", "united-states"),
+            PhoneNumber("12899046551", "CA", "canada", old_29d, "+1 289-904-6551", "telnyx", "canada"),
+            PhoneNumber("18122869798", "US", "united-states", "invalid-date", "+1 812-286-9798", "telnyx", "united-states"),
+        ]
+        results = [FetchResult("main", "u", 200, "tier1_curl_cffi", 100000, 80, None, "HIT", 1796185667259, nums)]
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["10000000000"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            with mock.patch("monitor.send_ntfy") as mock_send:
+                dirty, _ = process_results(
+                    results, state, sp, "dummy-topic", "tier1_curl_cffi",
+                    dry_run=True, allow_prune=False, now_utc_override=now,
+                )
+                self.assertTrue(dirty)
+                mock_send.assert_not_called()
+                for n in nums:
+                    self.assertIn(n.phone_number, state["seen"])
+
+                # Second sweep with identical numbers must remain silent (in-memory dedup)
+                process_results(
+                    results, state, sp, "dummy-topic", "tier1_curl_cffi",
+                    dry_run=True, allow_prune=False, now_utc_override=now,
+                )
+                mock_send.assert_not_called()
+
+    def test_freshness_gate_alerts_fresh_number(self):
+        now = datetime(2026, 12, 2, 8, 25, 0, tzinfo=timezone.utc)
+        fresh_20m = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertTrue(is_fresh_for_alert(fresh_20m, now_utc=now))
+
+        us = PhoneNumber("14788870168", "US", "united-states", fresh_20m, "+1 478-887-0168", "telnyx", "united-states")
+        results = [FetchResult("united-states", "u", 200, "tier1_curl_cffi", 100000, 80, None, "HIT", 1796185667259, [us])]
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["10000000000"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            with mock.patch("monitor.send_ntfy", return_value=True) as mock_send:
+                process_results(
+                    results, state, sp, "dummy-topic", "tier1_curl_cffi",
+                    dry_run=False, allow_prune=False, now_utc_override=now,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                sent_payload = mock_send.call_args[0][0]
+                self.assertEqual(sent_payload["title"], "\U0001f1fa\U0001f1f8 +1 478-887-0168")
+                self.assertNotIn("tags", sent_payload)
+                self.assertIn("14788870168", state["seen"])
+
+                # Subsequent tick must not re-alert
+                process_results(
+                    results, state, sp, "dummy-topic", "tier1_curl_cffi",
+                    dry_run=False, allow_prune=False, now_utc_override=now,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+
+    def test_burst_cap_limits_alerts_to_8_and_saves_all_20(self):
+        self.assertEqual(MAX_ALERTS_PER_SWEEP, 8)
+        now = datetime(2026, 12, 2, 8, 30, 0, tzinfo=timezone.utc)
+        nums = []
+        for i in range(1, 21):
+            created = (now - timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            phone = f"1478000{i:04d}"
+            nums.append(
+                PhoneNumber(phone, "US", "united-states", created, f"+1 478-000-{i:04d}", "telnyx", "united-states")
+            )
+        results = [FetchResult("united-states", "u", 200, "tier1_curl_cffi", 100000, 80, None, "HIT", 1796185667259, nums)]
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["10000000000"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            with mock.patch("monitor.time.sleep"):
+                with mock.patch("monitor.send_ntfy", return_value=True) as mock_send:
+                    process_results(
+                        results, state, sp, "dummy-topic", "tier1_curl_cffi",
+                        dry_run=False, allow_prune=False, now_utc_override=now,
+                    )
+                    self.assertEqual(mock_send.call_count, 8)
+                    sent_titles = [call[0][0]["title"] for call in mock_send.call_args_list]
+                    # Top 8 newest (i=1..8), dispatched oldest-to-newest (8 down to 1)
+                    expected_titles = [f"\U0001f1fa\U0001f1f8 +1 478-000-{i:04d}" for i in range(8, 0, -1)]
+                    self.assertEqual(sent_titles, expected_titles)
+                    # All 20 must be saved in state["seen"]
+                    for n in nums:
+                        self.assertIn(n.phone_number, state["seen"])
+
+    def test_60_day_live_safe_pruning_and_failure_health_guard(self):
+        self.assertEqual(SEEN_RETENTION_DAYS, 60)
         now = datetime(2026, 12, 2, 5, 0, 0, tzinfo=timezone.utc)
-        old_iso = (now - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        fresh_iso = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        seen = {"old_inactive": old_iso, "old_still_live": old_iso, "fresh": fresh_iso}
-        removed = prune_old_seen(seen, now_utc=now, active_phones={"old_still_live", "fresh"})
+        age_59d = (now - timedelta(days=59)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        age_61d = (now - timedelta(days=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        age_90d = (now - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        seen = {
+            "inactive_59d": age_59d,
+            "inactive_61d": age_61d,
+            "live_90d": age_90d,
+        }
+        removed = prune_seen(seen, now_utc=now, active_phones={"live_90d"})
         self.assertEqual(removed, 1)
-        self.assertNotIn("old_inactive", seen)
-        self.assertIn("old_still_live", seen)
-        self.assertIn("fresh", seen)
+        self.assertIn("inactive_59d", seen)
+        self.assertNotIn("inactive_61d", seen)
+        self.assertIn("live_90d", seen)
+
+        # Partial sweep (allow_prune=False) must NEVER prune even 90d-old entries
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["other_route_90d"] = age_90d
+            us = PhoneNumber("14788870168", "US", "united-states", age_59d, "+1 478-887-0168", "telnyx", "united-states")
+            res = [FetchResult("united-states", "u", 200, "tier1_curl_cffi", 100000, 80, None, "HIT", 1796185667259, [us])]
+            process_results(res, state, sp, "dummy-topic", "tier1_curl_cffi", dry_run=True, allow_prune=False, now_utc_override=now)
+            self.assertIn("other_route_90d", state["seen"])
 
         with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "seen.json"

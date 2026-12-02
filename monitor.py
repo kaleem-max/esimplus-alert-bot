@@ -34,6 +34,8 @@ from config import (
     BASE_URL,
     DROP_UTC_HOURS,
     FAILURE_ALERT_THRESHOLD,
+    MAX_ALERT_AGE_HOURS,
+    MAX_ALERTS_PER_SWEEP,
     MONITORED_ROUTES,
     NTFY_ENDPOINT,
     RSC_HEADERS,
@@ -336,6 +338,21 @@ def format_pkt_time(created_at_iso: str) -> str:
     return dt.astimezone(PKT_TZ).strftime("%I:%M %p")
 
 
+def is_fresh_for_alert(
+    created_at_iso: str,
+    now_utc: Optional[datetime] = None,
+    max_age_hours: float = MAX_ALERT_AGE_HOURS,
+) -> bool:
+    """Shield 1: Hard freshness gate. Return True iff createdAt parses and age <= max_age_hours."""
+    if not created_at_iso:
+        return False
+    dt = parse_iso_utc(created_at_iso)
+    if dt is None:
+        return False
+    now = now_utc or datetime.now(timezone.utc)
+    return (now - dt) <= timedelta(hours=max_age_hours)
+
+
 def build_number_alert_payload(
     topic: str,
     num: PhoneNumber,
@@ -352,10 +369,9 @@ def build_number_alert_payload(
 
     return {
         "topic": topic,
-        "title": f"{prefix}{num.friendly_phone_number}",
+        "title": f"{prefix}{cfg.flag_emoji} {num.friendly_phone_number}",
         "message": f"{cfg.name} \u2022 Added {freshness} ({pkt_time} PKT)",
         "priority": cfg.priority,
-        "tags": [cfg.flag_tag],
         "click": url,
         "actions": [
             {
@@ -732,12 +748,16 @@ def save_state(state_path: Path, state: Dict[str, Any]) -> None:
     os.replace(tmp_path, state_path)
 
 
-def prune_old_seen(
+def prune_seen(
     seen: Dict[str, str],
     now_utc: Optional[datetime] = None,
     active_phones: Optional[set[str]] = None,
 ) -> int:
-    """Remove seen entries older than SEEN_RETENTION_DAYS that are no longer live."""
+    """Shield 2: Live-safe 60-day pruning.
+
+    Removes seen entries older than SEEN_RETENTION_DAYS ONLY if they are NOT
+    present in `active_phones` (currently live on the site).
+    """
     now = now_utc or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=SEEN_RETENTION_DAYS)
     active = active_phones or set()
@@ -751,6 +771,10 @@ def prune_old_seen(
     for phone in to_delete:
         del seen[phone]
     return len(to_delete)
+
+
+# Backward-compatible alias
+prune_old_seen = prune_seen
 
 
 def merge_numbers(results: List[FetchResult]) -> Dict[str, PhoneNumber]:
@@ -783,12 +807,25 @@ def process_results(
     topic: str,
     active_tier: str,
     dry_run: bool = False,
+    active_phones: Optional[set[str]] = None,
+    allow_prune: bool = False,
+    now_utc_override: Optional[datetime] = None,
 ) -> Tuple[bool, Dict[str, PhoneNumber]]:
     """Process one batch of FetchResults, send alerts, update state when needed.
 
+    Enforces all 4 anti-spam shields:
+    1. Hard freshness gate (MAX_ALERT_AGE_HOURS = 6): old/unparseable numbers are
+       silently recorded into state without sending alerts.
+    2. Live-safe 60-day pruning: only runs when `allow_prune=True` (complete
+       multi-route live set known) and never prunes any number in `active_phones`.
+    3. Sweep burst circuit-breaker (MAX_ALERTS_PER_SWEEP = 8): caps individual
+       push alerts per sweep while recording all discovered numbers in state.
+    4. Immediate in-memory deduplication: every discovered number is inserted
+       into `state["seen"]` immediately so subsequent ticks cannot re-alert.
+
     Returns: (state_modified, merged_numbers)
     """
-    now_utc = datetime.now(timezone.utc)
+    now_utc = now_utc_override or datetime.now(timezone.utc)
     ok_results = [r for r in results if r.ok]
     state_dirty = False
 
@@ -891,30 +928,54 @@ def process_results(
         log(f"Seeded {len(seen)} numbers on first run. Newest US: {newest_us_str}")
         return True, merged
 
-    # Detect newly added numbers
-    new_allowlisted: List[Tuple[PhoneNumber, CountryConfig]] = []
+    # Detect newly added numbers (Shields 1, 3, and 4)
+    fresh_allowlisted: List[Tuple[PhoneNumber, CountryConfig]] = []
     newly_seen_count = 0
+    skipped_old_count = 0
 
     for phone, num in merged.items():
         if phone not in seen:
+            # Shield 4: Immediate in-memory deduplication (alerted or skipped)
             seen[phone] = num.created_at
             newly_seen_count += 1
             matched = match_target_country(num)
             if matched is not None:
                 _, cfg = matched
-                new_allowlisted.append((num, cfg))
+                # Shield 1: Hard freshness gate (<= MAX_ALERT_AGE_HOURS)
+                if is_fresh_for_alert(num.created_at, now_utc=now_utc):
+                    fresh_allowlisted.append((num, cfg))
+                else:
+                    skipped_old_count += 1
 
-    # Dispatch oldest-to-newest so absolute newest sits at top of Android notification shade
-    if new_allowlisted:
-        new_allowlisted.sort(key=lambda pair: pair[0].created_at)
-        log(f"NEW ALLOWLISTED DROPS DETECTED: {len(new_allowlisted)}")
-        for num, cfg in new_allowlisted:
+    if skipped_old_count > 0:
+        log(f"Skipped {skipped_old_count} old/unseeded numbers (>{MAX_ALERT_AGE_HOURS}h)")
+
+    # Shield 3: Sweep burst circuit-breaker (cap individual push alerts at MAX_ALERTS_PER_SWEEP)
+    if fresh_allowlisted:
+        total_fresh = len(fresh_allowlisted)
+        if total_fresh > MAX_ALERTS_PER_SWEEP:
+            fresh_allowlisted.sort(key=lambda pair: pair[0].created_at, reverse=True)
+            log(
+                f"WARN: Burst cap reached ({total_fresh} fresh drops > {MAX_ALERTS_PER_SWEEP}); "
+                f"capping push alerts to top {MAX_ALERTS_PER_SWEEP} newest (all {total_fresh} saved to state)."
+            )
+            fresh_allowlisted = fresh_allowlisted[:MAX_ALERTS_PER_SWEEP]
+
+        # Dispatch oldest-to-newest so absolute newest sits at top of Android notification shade
+        fresh_allowlisted.sort(key=lambda pair: pair[0].created_at)
+        log(f"NEW ALLOWLISTED DROPS DETECTED: {len(fresh_allowlisted)}")
+        for num, cfg in fresh_allowlisted:
             payload = build_number_alert_payload(topic, num, cfg, now_utc=now_utc, is_test=False)
             send_ntfy(payload, dry_run=dry_run)
-            if len(new_allowlisted) > 1:
+            if len(fresh_allowlisted) > 1:
                 time.sleep(0.35)
 
-    pruned = prune_old_seen(seen, now_utc=now_utc, active_phones=set(merged.keys()))
+    # Shield 2: Live-safe 60-day pruning ONLY when we have the full live set across all routes
+    pruned = 0
+    if allow_prune:
+        live_set = active_phones if active_phones is not None else set(merged.keys())
+        pruned = prune_seen(seen, now_utc=now_utc, active_phones=live_set)
+
     if newly_seen_count > 0 or pruned > 0:
         state_dirty = True
 
@@ -1031,16 +1092,26 @@ def run_single_mode(
     results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
 
     if allow_ip_handoff and is_burned_ip(results):
-        # Flush any non-critical ok numbers if present, without incrementing consecutiveFailures
+        # Flush any non-critical ok numbers if present, without incrementing consecutiveFailures or pruning
         ok_only = [r for r in results if r.ok]
         if ok_only:
-            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run, allow_prune=False)
         rem_min = compute_remaining_minutes(60.0, "single")
         log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
         write_github_output(True, rem_min)
         return 0, True, rem_min
 
-    _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+    # Only allow pruning when ALL monitored routes succeeded in this sweep
+    all_routes_ok = len([r for r in results if r.ok]) == len(MONITORED_ROUTES)
+    _, merged = process_results(
+        results,
+        state,
+        state_path,
+        topic,
+        fetcher.active_tier,
+        dry_run=dry_run,
+        allow_prune=all_routes_ok,
+    )
     write_github_output(False, 0)
 
     if send_test:
@@ -1079,16 +1150,33 @@ def run_drop_window(
     # Initial full sweep
     results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
 
+    # Track latest live phone set per route so partial cycles NEVER prune other routes' live numbers
+    live_phones_by_route: Dict[str, set[str]] = {}
+    for r in results:
+        if r.ok:
+            live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
+
     if allow_ip_handoff and is_burned_ip(results):
         ok_only = [r for r in results if r.ok]
         if ok_only:
-            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run, allow_prune=False)
         rem_min = compute_remaining_minutes(deadline - time.time(), "drop-window")
         log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
         write_github_output(True, rem_min)
         return True, rem_min
 
-    _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+    all_live = set().union(*live_phones_by_route.values()) if live_phones_by_route else set()
+    all_routes_known = len(live_phones_by_route) == len(MONITORED_ROUTES)
+    _, merged = process_results(
+        results,
+        state,
+        state_path,
+        topic,
+        fetcher.active_tier,
+        dry_run=dry_run,
+        active_phones=all_live,
+        allow_prune=all_routes_known,
+    )
 
     if send_test and merged:
         send_live_test_alert(merged, topic, dry_run=dry_run)
@@ -1129,14 +1217,20 @@ def run_drop_window(
 
         cycle += 1
         cycle_results = run_parallel_sweep(fetcher, due_routes)
+        for r in cycle_results:
+            if r.ok:
+                live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
 
         if allow_ip_handoff:
             cycle_results = _ensure_both_critical_checked(fetcher, cycle_results, route_lookup)
+            for r in cycle_results:
+                if r.ok:
+                    live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
             if is_burned_ip(cycle_results):
                 consecutive_burned_sweeps += 1
                 ok_only = [r for r in cycle_results if r.ok]
                 if ok_only:
-                    process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+                    process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run, allow_prune=False)
                 rem_sec = deadline - time.time()
                 if consecutive_burned_sweeps >= 2 and rem_sec >= 180.0:
                     rem_min = compute_remaining_minutes(rem_sec, "drop-window")
@@ -1154,7 +1248,19 @@ def run_drop_window(
                 continue
             consecutive_burned_sweeps = 0
 
-        process_results(cycle_results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+        # Pass cumulative live set across all 7 routes so partial cycles never evict live numbers
+        all_live = set().union(*live_phones_by_route.values()) if live_phones_by_route else set()
+        all_routes_known = len(live_phones_by_route) == len(MONITORED_ROUTES)
+        process_results(
+            cycle_results,
+            state,
+            state_path,
+            topic,
+            fetcher.active_tier,
+            dry_run=dry_run,
+            active_phones=all_live,
+            allow_prune=all_routes_known,
+        )
 
         post_ts = time.time()
         for res in cycle_results:
@@ -1183,7 +1289,8 @@ def run_daemon(
             run_drop_window(fetcher, state, state_path, topic, duration_minutes=remaining_min, dry_run=dry_run)
         else:
             results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
-            process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+            all_ok = len([r for r in results if r.ok]) == len(MONITORED_ROUTES)
+            process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run, allow_prune=all_ok)
             # Sleep until next 10-minute mark or upcoming drop hour :00
             now_utc = datetime.now(timezone.utc)
             next_hour = (now_utc.hour + 1) % 24

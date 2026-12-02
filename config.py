@@ -14,7 +14,7 @@ class CountryConfig:
     code: str          # ISO-2 country code in RSC JSON (e.g., "US")
     name: str          # Clean display name for Android push notifications
     dial_code: str     # Leading country calling code to strip for "Copy Local"
-    flag_tag: str      # ntfy.sh emoji shortcode (e.g., "us", "gb")
+    flag_emoji: str    # Direct Unicode flag emoji rendered at start of notification title
     priority: int      # ntfy.sh priority: 5 = max/urgent (USA), 4 = high (CA/EU)
 
 
@@ -25,24 +25,24 @@ class CountryConfig:
 # ==============================================================================
 TARGET_COUNTRIES: Dict[str, CountryConfig] = {
     # Tier 1 — Primary (Max Priority: 5)
-    "united-states":  CountryConfig("US", "USA",            "1",   "us", 5),
+    "united-states":  CountryConfig("US", "USA",            "1",   "\U0001F1FA\U0001F1F8", 5),
 
     # Tier 2 — High Priority Active Markets (Priority: 4)
-    "canada":         CountryConfig("CA", "Canada",         "1",   "ca", 4),
-    "united-kingdom": CountryConfig("GB", "United Kingdom", "44",  "gb", 4),
-    "poland":         CountryConfig("PL", "Poland",         "48",  "pl", 4),
-    "finland":        CountryConfig("FI", "Finland",        "358", "fi", 4),
-    "netherlands":    CountryConfig("NL", "Netherlands",    "31",  "nl", 4),
+    "canada":         CountryConfig("CA", "Canada",         "1",   "\U0001F1E8\U0001F1E6", 4),
+    "united-kingdom": CountryConfig("GB", "United Kingdom", "44",  "\U0001F1EC\U0001F1E7", 4),
+    "poland":         CountryConfig("PL", "Poland",         "48",  "\U0001F1F5\U0001F1F1", 4),
+    "finland":        CountryConfig("FI", "Finland",        "358", "\U0001F1EB\U0001F1EE", 4),
+    "netherlands":    CountryConfig("NL", "Netherlands",    "31",  "\U0001F1F3\U0001F1F1", 4),
 
     # Future-Proof European Restock Slugs (Priority: 4)
-    "sweden":         CountryConfig("SE", "Sweden",         "46",  "se", 4),
-    "switzerland":    CountryConfig("CH", "Switzerland",    "41",  "ch", 4),
-    "italy":          CountryConfig("IT", "Italy",          "39",  "it", 4),
-    "estonia":        CountryConfig("EE", "Estonia",        "372", "ee", 4),
-    "lithuania":      CountryConfig("LT", "Lithuania",      "370", "lt", 4),
+    "sweden":         CountryConfig("SE", "Sweden",         "46",  "\U0001F1F8\U0001F1EA", 4),
+    "switzerland":    CountryConfig("CH", "Switzerland",    "41",  "\U0001F1E8\U0001F1ED", 4),
+    "italy":          CountryConfig("IT", "Italy",          "39",  "\U0001F1EE\U0001F1F9", 4),
+    "estonia":        CountryConfig("EE", "Estonia",        "372", "\U0001F1EA\U0001F1EA", 4),
+    "lithuania":      CountryConfig("LT", "Lithuania",      "370", "\U0001F1F1\U0001F1F9", 4),
 
     # Optional — Uncomment the single line below to enable Puerto Rico alerts:
-    # "puerto-rico":  CountryConfig("PR", "Puerto Rico",    "1",   "pr", 4),
+    # "puerto-rico":  CountryConfig("PR", "Puerto Rico",    "1",   "\U0001F1F5\U0001F1F7", 4),
 }
 
 # Reverse lookup by ISO-2 code (handles any future slug aliasing safely)
@@ -74,9 +74,11 @@ RSC_HEADERS = {
     ),
 }
 
-# Operational tuning
+# Defense-in-depth anti-spam shields & operational tuning
+MAX_ALERT_AGE_HOURS = 6
+MAX_ALERTS_PER_SWEEP = 8
+SEEN_RETENTION_DAYS = 60
 STALE_DOUBLE_TAP_DELAY_SEC = 2.5
-SEEN_RETENTION_DAYS = 14
 FAILURE_ALERT_THRESHOLD = 5
 DROP_UTC_HOURS = (0, 4, 8, 12, 16, 20)
 NTFY_ENDPOINT = "https://ntfy.sh/"
