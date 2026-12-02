@@ -2,8 +2,8 @@
 
 Zero-cost, low-latency serverless monitor for temporary phone number rotations using a decoupled Cloudflare Workers scheduler, GitHub Actions 3-tier Python engine, and `ntfy.sh` mobile push notifications.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/crazymaxwell1/esimplus-alert-bot/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/crazymaxwell1/esimplus-alert-bot/actions/workflows/ci.yml)
-[![Monitor](https://img.shields.io/github/actions/workflow/status/crazymaxwell1/esimplus-alert-bot/monitor.yml?style=flat-square&label=Monitor)](https://github.com/crazymaxwell1/esimplus-alert-bot/actions/workflows/monitor.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/kaleem-max/esimplus-alert-bot/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/kaleem-max/esimplus-alert-bot/actions/workflows/ci.yml)
+[![Monitor](https://img.shields.io/github/actions/workflow/status/kaleem-max/esimplus-alert-bot/monitor.yml?style=flat-square&label=Monitor)](https://github.com/kaleem-max/esimplus-alert-bot/actions/workflows/monitor.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MIT License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 
