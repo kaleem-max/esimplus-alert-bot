@@ -27,104 +27,78 @@ concurrency:
 permissions: {}
 
 jobs:
-  monitor:
+  attempt_1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    permissions:
+      contents: write
+    outputs:
+      retry_needed: ${{ steps.run.outputs.retry_needed }}
+      remaining_minutes: ${{ steps.run.outputs.remaining_minutes }}
+    steps:
+      - name: Checkout main (fresh state)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Run monitor (Attempt 1 — fast-fail IP handoff enabled)
+        id: run
+        uses: ./.github/actions/run-monitor
+        with:
+          mode: ${{ inputs.mode || 'single' }}
+          send_test_alert: ${{ inputs.send_test_alert }}
+          duration_minutes: "42"
+          allow_ip_handoff: "true"
+          ntfy_topic: ${{ secrets.NTFY_TOPIC }}
+
+  attempt_2:
+    needs: attempt_1
+    if: needs.attempt_1.outputs.retry_needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    permissions:
+      contents: write
+    outputs:
+      retry_needed: ${{ steps.run.outputs.retry_needed }}
+      remaining_minutes: ${{ steps.run.outputs.remaining_minutes }}
+    steps:
+      - name: Checkout main (latest committed state)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Run monitor (Attempt 2 — fresh IP handoff)
+        id: run
+        uses: ./.github/actions/run-monitor
+        with:
+          mode: ${{ inputs.mode || 'single' }}
+          send_test_alert: ${{ inputs.send_test_alert }}
+          duration_minutes: ${{ needs.attempt_1.outputs.remaining_minutes }}
+          allow_ip_handoff: "true"
+          ntfy_topic: ${{ secrets.NTFY_TOPIC }}
+
+  attempt_3:
+    needs: attempt_2
+    if: needs.attempt_2.outputs.retry_needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 48
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
+      - name: Checkout main (latest committed state)
         uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-          cache: "pip"
+          ref: main
+          fetch-depth: 0
 
-      - name: Install lightweight HTTP dependencies
-        run: pip install -r requirements.txt
-
-      - name: Determine execution mode
-        id: config
-        shell: bash
-        env:
-          INPUT_MODE: ${{ inputs.mode }}
-          INPUT_SEND_TEST_ALERT: ${{ inputs.send_test_alert }}
-        run: |
-          mode="${INPUT_MODE:-single}"
-          if [ "$mode" != "drop-window" ]; then
-            mode="single"
-          fi
-          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
-          if [ "${INPUT_SEND_TEST_ALERT}" = "true" ]; then
-            echo "test_flag=--send-test-alert" >> "$GITHUB_OUTPUT"
-          else
-            echo "test_flag=" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Probe fast HTTP tiers (Tier 1 curl_cffi / Tier 2 urllib)
-        id: probe
-        shell: bash
-        run: |
-          set +e
-          python monitor.py --probe-only
-          rc=$?
-          if [ "$rc" -eq 0 ]; then
-            echo "need_playwright=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "need_playwright=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Restore Playwright Chromium cache (lazy fallback only)
-        if: steps.probe.outputs.need_playwright == 'true'
-        id: pw-cache
-        uses: actions/cache@v4
+      - name: Run monitor (Attempt 3 — final full 3-tier attempt)
+        id: run
+        uses: ./.github/actions/run-monitor
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-v1
-
-      - name: Install Playwright Chromium (only when HTTP tiers fail)
-        if: steps.probe.outputs.need_playwright == 'true'
-        env:
-          PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
-        run: |
-          pip install --no-cache-dir playwright
-          if [ "${PW_CACHE_HIT}" != "true" ]; then
-            playwright install chromium
-          fi
-          playwright install-deps chromium
-
-      - name: Run eSIM Plus Monitor
-        env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          RUN_MODE: ${{ steps.config.outputs.mode }}
-          TEST_FLAG: ${{ steps.config.outputs.test_flag }}
-        run: |
-          if [ -n "${TEST_FLAG}" ]; then
-            python monitor.py --mode "${RUN_MODE}" --duration-minutes 42 --send-test-alert
-          else
-            python monitor.py --mode "${RUN_MODE}" --duration-minutes 42
-          fi
-
-      - name: Commit updated state (only when changed)
-        if: always()
-        shell: bash
-        run: |
-          if git diff --quiet state/seen.json; then
-            echo "No state changes to commit."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/seen.json
-          git commit -m "chore(state): update seen numbers [skip ci]"
-          for attempt in 1 2 3; do
-            if git pull --rebase --autostash origin main && git push origin main; then
-              exit 0
-            fi
-            echo "Push attempt ${attempt} failed; retrying in 3s..."
-            sleep 3
-          done
-          echo "ERROR: Failed to push state/seen.json after 3 attempts."
-          exit 1
+          mode: ${{ inputs.mode || 'single' }}
+          send_test_alert: ${{ inputs.send_test_alert }}
+          duration_minutes: ${{ needs.attempt_2.outputs.remaining_minutes }}
+          allow_ip_handoff: "false"
+          ntfy_topic: ${{ secrets.NTFY_TOPIC }}

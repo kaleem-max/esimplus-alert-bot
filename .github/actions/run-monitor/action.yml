@@ -1,0 +1,124 @@
+name: "Run eSIM Plus Monitor"
+description: "Set up Python, execute monitor.py with optional IP handoff, and safely persist state/seen.json."
+
+inputs:
+  mode:
+    description: "Execution mode (single or drop-window)"
+    required: false
+    default: "single"
+  send_test_alert:
+    description: "Whether to dispatch one realistic [TEST] US alert on successful fetch"
+    required: false
+    default: "false"
+  duration_minutes:
+    description: "Duration in minutes (1..42) for drop-window mode"
+    required: false
+    default: "42"
+  allow_ip_handoff:
+    description: "Enable fast-fail handoff to a fresh runner IP if burned (skips Playwright)"
+    required: false
+    default: "false"
+  ntfy_topic:
+    description: "Private ntfy.sh topic passed from encrypted secrets"
+    required: true
+
+outputs:
+  retry_needed:
+    description: "true if the runner IP was burned and a fresh runner should take over"
+    value: ${{ steps.monitor.outputs.retry_needed }}
+  remaining_minutes:
+    description: "Remaining minutes for the handoff runner"
+    value: ${{ steps.monitor.outputs.remaining_minutes }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+        cache: "pip"
+
+    - name: Install lightweight HTTP dependencies
+      shell: bash
+      run: pip install -r requirements.txt
+
+    - name: Probe fast HTTP tiers (final attempt only)
+      if: inputs.allow_ip_handoff != 'true'
+      id: probe
+      shell: bash
+      run: |
+        set +e
+        python monitor.py --probe-only
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          echo "need_playwright=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "need_playwright=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore Playwright Chromium cache (final attempt fallback only)
+      if: inputs.allow_ip_handoff != 'true' && steps.probe.outputs.need_playwright == 'true'
+      id: pw-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-chromium-${{ runner.os }}-v1
+
+    - name: Install Playwright Chromium (final attempt fallback only)
+      if: inputs.allow_ip_handoff != 'true' && steps.probe.outputs.need_playwright == 'true'
+      shell: bash
+      env:
+        PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
+      run: |
+        pip install --no-cache-dir playwright
+        if [ "${PW_CACHE_HIT}" != "true" ]; then
+          playwright install chromium
+        fi
+        playwright install-deps chromium
+
+    - name: Run eSIM Plus Monitor
+      id: monitor
+      shell: bash
+      env:
+        NTFY_TOPIC: ${{ inputs.ntfy_topic }}
+        RUN_MODE: ${{ inputs.mode }}
+        SEND_TEST_ALERT: ${{ inputs.send_test_alert }}
+        DURATION_MINUTES: ${{ inputs.duration_minutes }}
+        ALLOW_IP_HANDOFF: ${{ inputs.allow_ip_handoff }}
+      run: |
+        mode="${RUN_MODE:-single}"
+        if [ "$mode" != "drop-window" ]; then
+          mode="single"
+        fi
+        duration="${DURATION_MINUTES:-42}"
+        args=(--mode "$mode" --duration-minutes "$duration")
+        if [ "${SEND_TEST_ALERT}" = "true" ]; then
+          args+=(--send-test-alert)
+        fi
+        if [ "${ALLOW_IP_HANDOFF}" = "true" ]; then
+          args+=(--allow-ip-handoff)
+        fi
+        python monitor.py "${args[@]}"
+
+    - name: Commit updated state (only when changed)
+      if: always()
+      shell: bash
+      run: |
+        if git diff --quiet state/seen.json; then
+          echo "No state changes to commit."
+          exit 0
+        fi
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add state/seen.json
+        git commit -m "chore(state): update seen numbers [skip ci]"
+        for attempt in 1 2 3; do
+          if git pull --rebase --autostash origin main && git push origin main; then
+            exit 0
+          fi
+          echo "Push attempt ${attempt} failed; retrying in 3s..."
+          sleep 3
+        done
+        echo "ERROR: Failed to push state/seen.json after 3 attempts."
+        exit 1

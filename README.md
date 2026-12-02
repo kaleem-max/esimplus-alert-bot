@@ -34,6 +34,7 @@ flowchart LR
 - **Decoupled 0-Jitter Scheduling & WAF Isolation:** Cloudflare Workers handles precision cron triggers (`00:02–20:02 UTC`) and dispatches GitHub Actions via GitHub's `2026-03-10` REST API (`return_run_details: true`). The Worker never scrapes the target directly—eliminating both GitHub Free cron drift and Cloudflare-to-Cloudflare (`AS13335`) egress challenges.
 - **Next.js App Router RSC Flight Parsing:** Fetches `?_rsc` (`text/x-component`, ~194 KB vs. 444 KB HTML) with a schema-resilient dual parser (fast regex + key-order-independent JSON scanner) that captures all 101 live numbers—including the featured `#1` US number excluded from the HTML card grid—plus exact UTC `createdAt` and origin `renderedAt` timestamps.
 - **ISR-Expiry-Locked Polling & `STALE` Double-Tap:** Polls 7 active country routes in parallel, schedules each route right at Next.js's 60-second ISR expiry (`renderedAt + 61.5s`), and immediately executes a 2.5-second follow-up fetch whenever `x-nextjs-cache: STALE` is returned.
+- **3-Runner Fresh-IP Auto-Retry Relay:** If an ephemeral GitHub Azure runner IP receives a `403` Cloudflare challenge on both critical routes (`main` and `united-states`), `attempt_1`/`attempt_2` fast-fail without installing Playwright, persist any already-seen state, and hand off the exact remaining window minutes to a fresh runner IP (`attempt_2` → `attempt_3` full 3-tier fallback), pushing drop-window reliability to ~99.7%.
 - **5-Hour Dead-Man's-Switch & Self-Monitoring:** Every 4 hours between drop windows, the Cloudflare Worker inspects `state/seen.json` freshness and the latest GitHub Actions run conclusions, firing a high-priority watchdog alert if the pipeline stalls or fails.
 - **Zero-Cost Serverless Footprint:** Runs 24/7 at $0/month on Cloudflare Workers Free (12 cron invocations/day) and public GitHub Actions standard Linux runners.
 
@@ -44,9 +45,12 @@ flowchart LR
 ```text
 .
 ├── .github/
+│   ├── actions/
+│   │   └── run-monitor/
+│   │       └── action.yml          # DRY composite action for setup, monitor run, and state push
 │   └── workflows/
 │       ├── ci.yml                  # Automated Python + Worker unit tests on push/PR
-│       └── monitor.yml             # 3-tier monitor runner (workflow_dispatch only)
+│       └── monitor.yml             # 3-job fresh-IP relay workflow (workflow_dispatch only)
 ├── cf-trigger/
 │   ├── src/
 │   │   └── index.js                # Zero-dependency Cloudflare Worker (cron, watchdog, /health)

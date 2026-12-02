@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import random
 import re
@@ -24,7 +25,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -84,10 +85,55 @@ class FetchResult:
     rendered_at_ms: Optional[int]
     numbers: List[PhoneNumber]
     error: Optional[str] = None
+    http_tier_statuses: Dict[str, Tuple[int, Optional[str]]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return self.status == 200 and not self.cf_mitigated and len(self.numbers) > 0
+
+
+CRITICAL_ROUTES = ("main", "united-states")
+
+
+def is_cf_403_or_challenge(status: int, cf_mitigated: Optional[str]) -> bool:
+    return status == 403 or bool(cf_mitigated)
+
+
+def is_route_http_burned(res: FetchResult) -> bool:
+    """Return True iff HTTP tiers on this route failed with 403 / CF challenge."""
+    if res.ok:
+        return False
+    if res.http_tier_statuses:
+        return all(
+            is_cf_403_or_challenge(st, mit)
+            for st, mit in res.http_tier_statuses.values()
+        )
+    return is_cf_403_or_challenge(res.status, res.cf_mitigated)
+
+
+def is_burned_ip(results: List[FetchResult]) -> bool:
+    """Strict burned-IP check: BOTH main AND united-states must fail 403/challenge."""
+    by_key = {r.route_key: r for r in results}
+    if not all(k in by_key for k in CRITICAL_ROUTES):
+        return False
+    return all(is_route_http_burned(by_key[k]) for k in CRITICAL_ROUTES)
+
+
+def compute_remaining_minutes(remaining_seconds: float, mode: str) -> int:
+    """Compute clamped handoff minutes: 1 for single, 3..42 for drop-window."""
+    if mode == "single":
+        return 1
+    return max(3, min(42, math.ceil(max(0.0, remaining_seconds) / 60.0)))
+
+
+def write_github_output(retry_needed: bool, remaining_minutes: int) -> None:
+    """Deterministically write handoff outputs to $GITHUB_OUTPUT when present."""
+    gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not gh_out:
+        return
+    with open(gh_out, "a", encoding="utf-8") as f:
+        f.write(f"retry_needed={'true' if retry_needed else 'false'}\n")
+        f.write(f"remaining_minutes={int(remaining_minutes)}\n")
 
 
 # Audited fast regex (~0.025 ms CPU in JS, <1 ms in Python)
@@ -619,9 +665,13 @@ class MultiTierFetcher:
         # Try active tier first, then remaining tiers in order
         ordered = [self.active_tier] + [t for t in tier_order if t != self.active_tier]
         last_res: Optional[FetchResult] = None
+        http_tier_statuses: Dict[str, Tuple[int, Optional[str]]] = {}
 
         for tier in ordered:
             res = self._run_tier(tier, route_key, path)
+            if tier in ("tier1_curl_cffi", "tier2_urllib"):
+                http_tier_statuses[tier] = (res.status, res.cf_mitigated)
+            res.http_tier_statuses = dict(http_tier_statuses)
             last_res = res
             if res.ok:
                 if tier != self.active_tier:
@@ -633,6 +683,7 @@ class MultiTierFetcher:
                     time.sleep(STALE_DOUBLE_TAP_DELAY_SEC)
                     res2 = self._run_tier(tier, route_key, path)
                     if res2.ok:
+                        res2.http_tier_statuses = dict(http_tier_statuses)
                         log(
                             f"[{route_key}] Double-tap => HTTP {res2.status} cache={res2.x_nextjs_cache} "
                             f"nums={len(res2.numbers)} renderedAt={res2.rendered_at_ms}"
@@ -645,6 +696,7 @@ class MultiTierFetcher:
             )
 
         assert last_res is not None
+        last_res.http_tier_statuses = dict(http_tier_statuses)
         return last_res
 
 
@@ -944,6 +996,64 @@ def compute_next_poll_ts(res: FetchResult, is_core: bool, now_ts: float) -> floa
     return now_ts + (45.0 if is_core else 75.0) + random.uniform(0, 5.0)
 
 
+def _ensure_both_critical_checked(
+    fetcher: MultiTierFetcher,
+    cycle_results: List[FetchResult],
+    route_lookup: Dict[str, Tuple[str, bool]],
+) -> List[FetchResult]:
+    """If one critical route hit 403/challenge mid-loop, verify the other too."""
+    by_key = {r.route_key: r for r in cycle_results}
+    any_crit_burned = any(k in by_key and is_route_http_burned(by_key[k]) for k in CRITICAL_ROUTES)
+    if not any_crit_burned:
+        return cycle_results
+    extra: List[FetchResult] = []
+    for k in CRITICAL_ROUTES:
+        if k not in by_key and k in route_lookup:
+            path, _ = route_lookup[k]
+            res = fetcher.fetch_route(k, path, stale_double_tap=False)
+            extra.append(res)
+    return cycle_results + extra if extra else cycle_results
+
+
+def run_single_mode(
+    fetcher: MultiTierFetcher,
+    state: Dict[str, Any],
+    state_path: Path,
+    topic: str,
+    send_test: bool = False,
+    dry_run: bool = False,
+    allow_ip_handoff: bool = False,
+) -> Tuple[int, bool, int]:
+    """Execute a single parallel sweep with optional fast-fail IP handoff.
+
+    Returns: (exit_code, retry_needed, remaining_minutes)
+    """
+    results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
+
+    if allow_ip_handoff and is_burned_ip(results):
+        # Flush any non-critical ok numbers if present, without incrementing consecutiveFailures
+        ok_only = [r for r in results if r.ok]
+        if ok_only:
+            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+        rem_min = compute_remaining_minutes(60.0, "single")
+        log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
+        write_github_output(True, rem_min)
+        return 0, True, rem_min
+
+    _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+    write_github_output(False, 0)
+
+    if send_test:
+        if not merged:
+            log("WARN: Skipping test alert because no live numbers were fetched.")
+            return 1, False, 0
+        ok = send_live_test_alert(merged, topic, dry_run=dry_run)
+        if not ok:
+            return 1, False, 0
+
+    return (0 if any(r.ok for r in results) else 2), False, 0
+
+
 def run_drop_window(
     fetcher: MultiTierFetcher,
     state: Dict[str, Any],
@@ -952,14 +1062,32 @@ def run_drop_window(
     duration_minutes: float,
     dry_run: bool = False,
     send_test: bool = False,
-) -> None:
-    """Run ISR-expiry-locked polling loop for `duration_minutes`."""
+    allow_ip_handoff: bool = False,
+) -> Tuple[bool, int]:
+    """Run ISR-expiry-locked polling loop for `duration_minutes` (clamped 1..42).
+
+    Returns: (retry_needed, remaining_minutes)
+    """
+    clamped_duration = max(1.0, min(42.0, float(duration_minutes)))
     start_ts = time.time()
-    deadline = start_ts + (duration_minutes * 60.0)
-    log(f"Starting drop-window loop for {duration_minutes:.1f} min across {len(MONITORED_ROUTES)} routes...")
+    deadline = start_ts + (clamped_duration * 60.0)
+    log(
+        f"Starting drop-window loop for {clamped_duration:.1f} min across "
+        f"{len(MONITORED_ROUTES)} routes (allow_ip_handoff={allow_ip_handoff})..."
+    )
 
     # Initial full sweep
     results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
+
+    if allow_ip_handoff and is_burned_ip(results):
+        ok_only = [r for r in results if r.ok]
+        if ok_only:
+            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+        rem_min = compute_remaining_minutes(deadline - time.time(), "drop-window")
+        log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
+        write_github_output(True, rem_min)
+        return True, rem_min
+
     _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
 
     if send_test and merged:
@@ -975,6 +1103,7 @@ def run_drop_window(
     route_lookup = {key: (path, is_core) for key, path, is_core in MONITORED_ROUTES}
 
     cycle = 1
+    consecutive_burned_sweeps = 0
     while time.time() < deadline:
         now_ts = time.time()
         next_due = min(schedule.values())
@@ -1000,6 +1129,31 @@ def run_drop_window(
 
         cycle += 1
         cycle_results = run_parallel_sweep(fetcher, due_routes)
+
+        if allow_ip_handoff:
+            cycle_results = _ensure_both_critical_checked(fetcher, cycle_results, route_lookup)
+            if is_burned_ip(cycle_results):
+                consecutive_burned_sweeps += 1
+                ok_only = [r for r in cycle_results if r.ok]
+                if ok_only:
+                    process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
+                rem_sec = deadline - time.time()
+                if consecutive_burned_sweeps >= 2 and rem_sec >= 180.0:
+                    rem_min = compute_remaining_minutes(rem_sec, "drop-window")
+                    log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
+                    write_github_output(True, rem_min)
+                    return True, rem_min
+                # Re-check both critical routes quickly to confirm burn on next sweep
+                post_ts = time.time()
+                for ck in CRITICAL_ROUTES:
+                    schedule[ck] = post_ts + 15.0
+                for res in cycle_results:
+                    if res.route_key not in CRITICAL_ROUTES:
+                        _, is_core = route_lookup[res.route_key]
+                        schedule[res.route_key] = compute_next_poll_ts(res, is_core, post_ts)
+                continue
+            consecutive_burned_sweeps = 0
+
         process_results(cycle_results, state, state_path, topic, fetcher.active_tier, dry_run=dry_run)
 
         post_ts = time.time()
@@ -1009,6 +1163,8 @@ def run_drop_window(
 
     elapsed_min = (time.time() - start_ts) / 60.0
     log(f"Drop-window loop completed cleanly after {elapsed_min:.1f} min ({cycle} cycles).")
+    write_github_output(False, 0)
+    return False, 0
 
 
 def run_daemon(
@@ -1046,11 +1202,12 @@ def run_daemon(
 def main() -> int:
     parser = argparse.ArgumentParser(description="eSIM Plus Temporary Numbers Alert Monitor")
     parser.add_argument("--mode", choices=["single", "drop-window", "daemon"], default="single")
-    parser.add_argument("--duration-minutes", type=float, default=42.0, help="Duration for drop-window mode")
+    parser.add_argument("--duration-minutes", type=float, default=42.0, help="Duration (1..42) for drop-window mode")
     parser.add_argument("--state-file", type=str, default="state/seen.json", help="Path to persistent JSON state")
     parser.add_argument("--send-test-alert", action="store_true", help="Send one realistic [TEST] US alert")
     parser.add_argument("--dry-run", action="store_true", help="Fetch & parse without sending alerts or saving state")
     parser.add_argument("--no-playwright", action="store_true", help="Disable Tier 3 Playwright fallback")
+    parser.add_argument("--allow-ip-handoff", action="store_true", help="Fast-fail and hand off to a fresh runner IP if burned")
     parser.add_argument("--probe-only", action="store_true", help="Quick 1-route HTTP tier probe (exit 0 if HTTP works, 42 if Playwright needed)")
     args = parser.parse_args()
 
@@ -1066,30 +1223,38 @@ def main() -> int:
     topic = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("NTFY_TOPIC", "").strip())
     if not topic and not args.dry_run:
         log("ERROR: NTFY_TOPIC environment variable is not set.")
+        write_github_output(False, 0)
         return 1
 
     state_path = Path(args.state_file)
     state = load_state(state_path)
-    fetcher = MultiTierFetcher(allow_playwright=not args.no_playwright)
+    # Never launch slow Playwright on burned IPs when handoff to a fresh runner IP is enabled
+    allow_pw = (not args.no_playwright) and (not args.allow_ip_handoff)
+    fetcher = MultiTierFetcher(allow_playwright=allow_pw)
 
     if args.mode == "single":
-        results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
-        _, merged = process_results(results, state, state_path, topic, fetcher.active_tier, dry_run=args.dry_run)
-        if args.send_test_alert:
-            ok = send_live_test_alert(merged, topic, dry_run=args.dry_run)
-            if not ok:
-                return 1
-        return 0 if any(r.ok for r in results) else 2
+        rc, _, _ = run_single_mode(
+            fetcher=fetcher,
+            state=state,
+            state_path=state_path,
+            topic=topic,
+            send_test=args.send_test_alert,
+            dry_run=args.dry_run,
+            allow_ip_handoff=args.allow_ip_handoff,
+        )
+        return rc
 
     if args.mode == "drop-window":
+        clamped_minutes = max(1, min(42, int(round(args.duration_minutes))))
         run_drop_window(
             fetcher=fetcher,
             state=state,
             state_path=state_path,
             topic=topic,
-            duration_minutes=args.duration_minutes,
+            duration_minutes=clamped_minutes,
             dry_run=args.dry_run,
             send_test=args.send_test_alert,
+            allow_ip_handoff=args.allow_ip_handoff,
         )
         return 0
 

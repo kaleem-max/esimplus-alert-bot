@@ -1,24 +1,31 @@
 """Unit tests for parser resilience, country filtering, formatting, and state hygiene."""
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from config import TARGET_COUNTRIES
 from monitor import (
     FetchResult,
+    MultiTierFetcher,
     PhoneNumber,
     build_number_alert_payload,
+    compute_remaining_minutes,
     extract_national_digits,
     format_freshness,
+    is_burned_ip,
     load_state,
     match_target_country,
     parse_rsc_payload,
     process_results,
     prune_old_seen,
     redact_secrets,
+    run_drop_window,
+    run_single_mode,
 )
 
 
@@ -156,6 +163,114 @@ class TestEsimMonitor(unittest.TestCase):
         self.assertNotIn("my-secret-topic", masked)
         self.assertNotIn("tok_12345", masked)
         self.assertEqual(masked, "HTTP 400 invalid topic [REDACTED] with token [REDACTED]")
+
+    def test_compute_remaining_minutes_clamping(self):
+        self.assertEqual(compute_remaining_minutes(0, "drop-window"), 3)
+        self.assertEqual(compute_remaining_minutes(90, "drop-window"), 3)
+        self.assertEqual(compute_remaining_minutes(610, "drop-window"), 11)
+        self.assertEqual(compute_remaining_minutes(3600, "drop-window"), 42)
+        self.assertEqual(compute_remaining_minutes(3600, "single"), 1)
+
+    def test_ip_handoff_when_both_critical_routes_403(self):
+        burned_tiers = {"tier1_curl_cffi": (403, "challenge"), "tier2_urllib": (403, "challenge")}
+        burned_results = [
+            FetchResult("main", "u1", 403, "tier2_urllib", 0, 50, "challenge", None, None, [], http_tier_statuses=burned_tiers),
+            FetchResult("united-states", "u2", 403, "tier2_urllib", 0, 50, "challenge", None, None, [], http_tier_statuses=burned_tiers),
+        ]
+        self.assertTrue(is_burned_ip(burned_results))
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            gh_out = Path(td) / "gh_output.txt"
+            state = load_state(sp)
+            fetcher = MultiTierFetcher(allow_playwright=False)
+
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_out)}):
+                with mock.patch("monitor.run_parallel_sweep", return_value=burned_results):
+                    with mock.patch("monitor.send_live_test_alert") as mock_test_alert:
+                        rc, retry, rem = run_single_mode(
+                            fetcher, state, sp, "dummy-topic",
+                            send_test=True, dry_run=True, allow_ip_handoff=True,
+                        )
+                        self.assertEqual(rc, 0)
+                        self.assertTrue(retry)
+                        self.assertEqual(rem, 1)
+                        self.assertEqual(state["consecutiveFailures"], 0)
+                        mock_test_alert.assert_not_called()
+
+            out_text = gh_out.read_text(encoding="utf-8")
+            self.assertIn("retry_needed=true\n", out_text)
+            self.assertIn("remaining_minutes=1\n", out_text)
+
+            # Drop-window startup handoff clamps remaining_minutes within 3..42
+            gh_out2 = Path(td) / "gh_output_dw.txt"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_out2)}):
+                with mock.patch("monitor.run_parallel_sweep", return_value=burned_results):
+                    retry_dw, rem_dw = run_drop_window(
+                        fetcher, state, sp, "dummy-topic",
+                        duration_minutes=20, dry_run=True, allow_ip_handoff=True,
+                    )
+                    self.assertTrue(retry_dw)
+                    self.assertTrue(3 <= rem_dw <= 42)
+                    self.assertEqual(state["consecutiveFailures"], 0)
+            out_dw = gh_out2.read_text(encoding="utf-8")
+            self.assertIn("retry_needed=true\n", out_dw)
+            self.assertIn(f"remaining_minutes={rem_dw}\n", out_dw)
+
+    def test_no_ip_handoff_on_partial_block(self):
+        us_num = PhoneNumber("14788870168", "US", "united-states", "2026-12-02T04:03:04Z", "+1 478-887-0168", "telnyx", "main")
+        burned_tiers = {"tier1_curl_cffi": (403, "challenge"), "tier2_urllib": (403, "challenge")}
+        partial_results = [
+            FetchResult("main", "u1", 200, "tier1_curl_cffi", 190000, 120, None, "HIT", 1796185667259, [us_num]),
+            FetchResult("united-states", "u2", 403, "tier2_urllib", 0, 50, "challenge", None, None, [], http_tier_statuses=burned_tiers),
+            FetchResult("poland", "u3", 403, "tier2_urllib", 0, 50, "challenge", None, None, [], http_tier_statuses=burned_tiers),
+        ]
+        self.assertFalse(is_burned_ip(partial_results))
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            gh_out = Path(td) / "gh_output.txt"
+            state = load_state(sp)
+            fetcher = MultiTierFetcher(allow_playwright=False)
+
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_out)}):
+                with mock.patch("monitor.run_parallel_sweep", return_value=partial_results):
+                    rc, retry, rem = run_single_mode(
+                        fetcher, state, sp, "dummy-topic",
+                        send_test=False, dry_run=True, allow_ip_handoff=True,
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertFalse(retry)
+                    self.assertEqual(rem, 0)
+            out_text = gh_out.read_text(encoding="utf-8")
+            self.assertIn("retry_needed=false\n", out_text)
+            self.assertIn("remaining_minutes=0\n", out_text)
+
+    def test_final_attempt_records_failure_and_no_handoff(self):
+        burned_tiers = {"tier1_curl_cffi": (403, "challenge"), "tier2_urllib": (403, "challenge")}
+        burned_results = [
+            FetchResult("main", "u1", 403, "tier3_playwright", 0, 50, "challenge", None, None, [], http_tier_statuses=burned_tiers),
+            FetchResult("united-states", "u2", 403, "tier3_playwright", 0, 50, "challenge", None, None, [], http_tier_statuses=burned_tiers),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            gh_out = Path(td) / "gh_output.txt"
+            state = load_state(sp)
+            fetcher = MultiTierFetcher(allow_playwright=True)
+
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_out)}):
+                with mock.patch("monitor.run_parallel_sweep", return_value=burned_results):
+                    rc, retry, rem = run_single_mode(
+                        fetcher, state, sp, "dummy-topic",
+                        send_test=False, dry_run=True, allow_ip_handoff=False,
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(retry)
+                    self.assertEqual(rem, 0)
+                    self.assertEqual(state["consecutiveFailures"], 1)
+            out_text = gh_out.read_text(encoding="utf-8")
+            self.assertIn("retry_needed=false\n", out_text)
+            self.assertIn("remaining_minutes=0\n", out_text)
 
 
 if __name__ == "__main__":
