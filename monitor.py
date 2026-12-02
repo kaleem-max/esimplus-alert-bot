@@ -294,7 +294,7 @@ def build_number_alert_payload(
 
     return {
         "topic": topic,
-        "title": f"{prefix}NEW {cfg.name}: {num.friendly_phone_number}",
+        "title": f"{prefix}NEW {cfg.code}: {num.friendly_phone_number}",
         "message": (
             f"Number: {num.friendly_phone_number}\n"
             f"Country: {cfg.name} ({cfg.code})\n"
@@ -749,6 +749,12 @@ def process_results(
     # At least one route succeeded
     merged = merge_numbers(ok_results)
     max_rendered = max((r.rendered_at_ms for r in ok_results if r.rendered_at_ms), default=None)
+    us_nums = sorted(
+        [n for n in merged.values() if n.country_code == "US" or n.slug == "united-states"],
+        key=lambda n: n.created_at,
+        reverse=True,
+    )
+    newest_us_obj = us_nums[0] if us_nums else None
 
     # Recovery notification
     if state.get("alertedDown", False):
@@ -780,15 +786,12 @@ def process_results(
         for phone, num in merged.items():
             seen[phone] = num.created_at
 
-        us_nums = sorted(
-            [n for n in merged.values() if n.country_code == "US" or n.slug == "united-states"],
-            key=lambda n: n.created_at,
-            reverse=True,
-        )
         newest_us_str = "none visible"
-        if us_nums:
-            fresh, hhmm = format_freshness(us_nums[0].created_at, now_utc)
-            newest_us_str = f"{us_nums[0].friendly_phone_number} (added {fresh}, {hhmm} UTC)"
+        if newest_us_obj:
+            fresh, hhmm = format_freshness(newest_us_obj.created_at, now_utc)
+            newest_us_str = f"{newest_us_obj.friendly_phone_number} (added {fresh}, {hhmm} UTC)"
+            state["newestUS"] = newest_us_obj.friendly_phone_number
+            state["newestUSCreatedAt"] = newest_us_obj.created_at
 
         arch_label = "GitHub Actions Python Engine" if os.environ.get("GITHUB_ACTIONS") == "true" else "Local/Daemon Python Engine"
         send_ntfy(
@@ -839,6 +842,19 @@ def process_results(
 
     pruned = prune_old_seen(seen, now_utc=now_utc, active_phones=set(merged.keys()))
     if newly_seen_count > 0 or pruned > 0:
+        state_dirty = True
+
+    # Keep newestUS and lastSuccessAt fresh (heartbeat at 3.5h so 5h Cloudflare Watchdog never false-alarms)
+    if newest_us_obj and (
+        state.get("newestUS") != newest_us_obj.friendly_phone_number
+        or state.get("newestUSCreatedAt") != newest_us_obj.created_at
+    ):
+        state["newestUS"] = newest_us_obj.friendly_phone_number
+        state["newestUSCreatedAt"] = newest_us_obj.created_at
+        state_dirty = True
+
+    last_ok_dt = parse_iso_utc(state.get("lastSuccessAt") or "")
+    if last_ok_dt is None or (now_utc - last_ok_dt) >= timedelta(hours=3, minutes=30):
         state_dirty = True
 
     if state_dirty:

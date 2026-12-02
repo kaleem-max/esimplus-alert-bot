@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "esim-cf-trigger",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-02",
+  "no_bundle": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "vars": {
+    "GITHUB_REPO": "esimplus-alert-bot",
+    "GITHUB_WORKFLOW": "monitor.yml",
+    "GITHUB_REF": "main",
+    "STATE_FILE_PATH": "state/seen.json",
+    "STALE_THRESHOLD_HOURS": "5"
+  },
+  "triggers": {
+    "crons": [
+      "2 0,4,8,12,16,20 * * *",
+      "25 2,6,10,14,18,22 * * *"
+    ]
+  }
+}

@@ -1,11 +1,8 @@
 name: eSIM Plus Temporary Number Monitor
 
 on:
-  schedule:
-    # 1. Pre-Drop Window Launch (beats GitHub 5-12 min cron jitter; runs 42m locked on ISR expiry)
-    - cron: "55 23,3,7,11,15,19 * * *"
-    # 2. Off-Hour Safety Heartbeat (catches any unscheduled drops)
-    - cron: "25 1,2,3,5,6,7,9,10,11,13,14,15,17,18,19,21,22,23 * * *"
+  # Driven by Cloudflare Worker `esim-cf-trigger` via workflow_dispatch (0-second cron precision).
+  # Built-in GitHub `schedule:` triggers removed to prevent cron jitter and duplicate queuing.
   workflow_dispatch:
     inputs:
       mode:
@@ -50,18 +47,10 @@ jobs:
         id: config
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
-            if [ "${{ inputs.send_test_alert }}" = "true" ]; then
-              echo "test_flag=--send-test-alert" >> "$GITHUB_OUTPUT"
-            else
-              echo "test_flag=" >> "$GITHUB_OUTPUT"
-            fi
-          elif [ "${{ github.event.schedule }}" = "55 23,3,7,11,15,19 * * *" ]; then
-            echo "mode=drop-window" >> "$GITHUB_OUTPUT"
-            echo "test_flag=" >> "$GITHUB_OUTPUT"
+          echo "mode=${{ inputs.mode || 'single' }}" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.send_test_alert }}" = "true" ]; then
+            echo "test_flag=--send-test-alert" >> "$GITHUB_OUTPUT"
           else
-            echo "mode=single" >> "$GITHUB_OUTPUT"
             echo "test_flag=" >> "$GITHUB_OUTPUT"
           fi
 

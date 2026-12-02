@@ -103,7 +103,7 @@ class TestEsimMonitor(unittest.TestCase):
         now = datetime(2026, 12, 2, 4, 20, 4, tzinfo=timezone.utc)
         us = PhoneNumber("14788870168", "US", "united-states", "2026-12-02T04:03:04.000000Z", "+1 478-887-0168", "telnyx", "united-states")
         payload = build_number_alert_payload("dummy-topic", us, TARGET_COUNTRIES["united-states"], now_utc=now)
-        self.assertEqual(payload["title"], "NEW USA: +1 478-887-0168")
+        self.assertEqual(payload["title"], "NEW US: +1 478-887-0168")
         self.assertEqual(payload["priority"], 5)
         self.assertEqual(payload["tags"], ["us", "zap"])
         self.assertEqual(payload["click"], "https://esimplus.me/temporary-numbers/united-states/14788870168")

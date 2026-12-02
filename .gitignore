@@ -4,6 +4,10 @@ __pycache__/
 venv/
 .env
 .env.*
+.dev.vars
+cf-trigger/.dev.vars
+.wrangler/
+cf-trigger/.wrangler/
 _audit_tmp/
 .playwright-mcp/
 *.log
