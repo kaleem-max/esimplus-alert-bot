@@ -273,7 +273,7 @@
     "3197010223526": "2026-11-10T20:02:35.000000Z",
     "3197010283759": "2026-11-10T20:02:35.000000Z"
   },
-  "consecutiveFailures": 0,
+  "consecutiveFailures": 1,
   "alertedDown": false,
   "lastSuccessAt": "2026-12-02T05:41:15Z",
   "lastRenderedAt": 1796190070467,
