@@ -349,7 +349,16 @@ def send_ntfy(payload: Dict[str, Any], dry_run: bool = False) -> bool:
                     return True
                 log(f"WARN: ntfy.sh HTTP {status} on attempt {attempt}: {title}")
         except urllib.error.HTTPError as e:
-            log(f"WARN: ntfy.sh HTTPError {e.code} on attempt {attempt}: {title}")
+            err_detail = ""
+            try:
+                raw_err = e.read().decode("utf-8", errors="replace")[:200]
+                topic_val = str(payload.get("topic", ""))
+                if topic_val:
+                    raw_err = raw_err.replace(topic_val, "***")
+                err_detail = f" body={raw_err}"
+            except Exception:
+                pass
+            log(f"WARN: ntfy.sh HTTPError {e.code} on attempt {attempt}: {title}{err_detail}")
         except Exception as e:
             log(f"WARN: ntfy.sh network error on attempt {attempt} ({type(e).__name__}): {title}")
         if attempt < 3:
@@ -1009,7 +1018,7 @@ def main() -> int:
         log(f"Probe HTTP tiers blocked/failed (HTTP {res.status}, cf-mitigated={res.cf_mitigated}); Playwright fallback needed.")
         return 42
 
-    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    topic = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("NTFY_TOPIC", "").strip())
     if not topic and not args.dry_run:
         log("ERROR: NTFY_TOPIC environment variable is not set.")
         return 1
