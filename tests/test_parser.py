@@ -18,6 +18,7 @@ from monitor import (
     parse_rsc_payload,
     process_results,
     prune_old_seen,
+    redact_secrets,
 )
 
 
@@ -148,6 +149,13 @@ class TestEsimMonitor(unittest.TestCase):
                 process_results(fail_res, state, sp, "dummy-topic", "tier1", dry_run=True)
             self.assertEqual(state["consecutiveFailures"], 5)
             self.assertTrue(state["alertedDown"])
+
+    def test_redact_secrets_masks_sensitive_values(self):
+        raw = "HTTP 400 invalid topic my-secret-topic with token tok_12345"
+        masked = redact_secrets(raw, ("my-secret-topic", "tok_12345"))
+        self.assertNotIn("my-secret-topic", masked)
+        self.assertNotIn("tok_12345", masked)
+        self.assertEqual(masked, "HTTP 400 invalid topic [REDACTED] with token [REDACTED]")
 
 
 if __name__ == "__main__":

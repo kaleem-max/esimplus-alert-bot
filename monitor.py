@@ -332,10 +332,27 @@ def build_number_alert_payload(
     }
 
 
+def redact_secrets(text: str, extra_secrets: Tuple[str, ...] = ()) -> str:
+    """Strictly mask secret values in logs or error messages before printing."""
+    out = str(text)
+    candidates = [
+        *extra_secrets,
+        os.environ.get("NTFY_TOPIC", ""),
+        os.environ.get("GITHUB_PAT", ""),
+        os.environ.get("ADMIN_TOKEN", ""),
+    ]
+    for secret in candidates:
+        cleaned = str(secret or "").strip()
+        if cleaned:
+            out = out.replace(cleaned, "[REDACTED]")
+    return out
+
+
 def send_ntfy(payload: Dict[str, Any], dry_run: bool = False) -> bool:
     """Publish JSON payload to root https://ntfy.sh/ endpoint. Never logs topic."""
     title = payload.get("title", "")
     priority = payload.get("priority", 3)
+    topic_val = str(payload.get("topic", ""))
     if dry_run:
         log(f"[DRY-RUN] Would send ntfy (priority={priority}): {title}")
         return True
@@ -359,15 +376,13 @@ def send_ntfy(payload: Dict[str, Any], dry_run: bool = False) -> bool:
             err_detail = ""
             try:
                 raw_err = e.read().decode("utf-8", errors="replace")[:200]
-                topic_val = str(payload.get("topic", ""))
-                if topic_val:
-                    raw_err = raw_err.replace(topic_val, "***")
-                err_detail = f" body={raw_err}"
+                err_detail = f" body={redact_secrets(raw_err, (topic_val,))}"
             except Exception:
                 pass
             log(f"WARN: ntfy.sh HTTPError {e.code} on attempt {attempt}: {title}{err_detail}")
         except Exception as e:
-            log(f"WARN: ntfy.sh network error on attempt {attempt} ({type(e).__name__}): {title}")
+            safe_err = redact_secrets(str(e), (topic_val,))
+            log(f"WARN: ntfy.sh network error on attempt {attempt} ({type(e).__name__}: {safe_err}): {title}")
         if attempt < 3:
             time.sleep(attempt)
     return False

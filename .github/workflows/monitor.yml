@@ -23,13 +23,15 @@ concurrency:
   group: esim-monitor
   cancel-in-progress: false
 
-permissions:
-  contents: write
+# Least-privilege default: grant zero permissions globally; elevate strictly per job.
+permissions: {}
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
     timeout-minutes: 48
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,9 +48,16 @@ jobs:
       - name: Determine execution mode
         id: config
         shell: bash
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_SEND_TEST_ALERT: ${{ inputs.send_test_alert }}
         run: |
-          echo "mode=${{ inputs.mode || 'single' }}" >> "$GITHUB_OUTPUT"
-          if [ "${{ inputs.send_test_alert }}" = "true" ]; then
+          mode="${INPUT_MODE:-single}"
+          if [ "$mode" != "drop-window" ]; then
+            mode="single"
+          fi
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          if [ "${INPUT_SEND_TEST_ALERT}" = "true" ]; then
             echo "test_flag=--send-test-alert" >> "$GITHUB_OUTPUT"
           else
             echo "test_flag=" >> "$GITHUB_OUTPUT"
@@ -77,21 +86,26 @@ jobs:
 
       - name: Install Playwright Chromium (only when HTTP tiers fail)
         if: steps.probe.outputs.need_playwright == 'true'
+        env:
+          PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
         run: |
           pip install --no-cache-dir playwright
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+          if [ "${PW_CACHE_HIT}" != "true" ]; then
             playwright install chromium
           fi
           playwright install-deps chromium
 
-      - name: Run eSIM Plus Monitor (${{ steps.config.outputs.mode }})
+      - name: Run eSIM Plus Monitor
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_MODE: ${{ steps.config.outputs.mode }}
+          TEST_FLAG: ${{ steps.config.outputs.test_flag }}
         run: |
-          python monitor.py \
-            --mode "${{ steps.config.outputs.mode }}" \
-            --duration-minutes 42 \
-            ${{ steps.config.outputs.test_flag }}
+          if [ -n "${TEST_FLAG}" ]; then
+            python monitor.py --mode "${RUN_MODE}" --duration-minutes 42 --send-test-alert
+          else
+            python monitor.py --mode "${RUN_MODE}" --duration-minutes 42
+          fi
 
       - name: Commit updated state (only when changed)
         if: always()
@@ -105,5 +119,12 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state/seen.json
           git commit -m "chore(state): update seen numbers [skip ci]"
-          git pull --rebase origin main
-          git push origin main
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin main && git push origin main; then
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed; retrying in 3s..."
+            sleep 3
+          done
+          echo "ERROR: Failed to push state/seen.json after 3 attempts."
+          exit 1

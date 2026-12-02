@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import worker, { deriveNewestUS, timingSafeEqualStrings } from "../cf-trigger/src/index.js";
+import test from "node:test";
+import worker, {
+  deriveNewestUS,
+  redactSecrets,
+  timingSafeEqualStrings,
+} from "../cf-trigger/src/index.js";
 
 const ENV = {
-  GITHUB_PAT: "dummy_pat_value",
+  GITHUB_PAT: "dummy_pat_secret_value",
   ADMIN_TOKEN: "0123456789abcdef0123456789abcdef",
-  NTFY_TOPIC: "dummy-watchdog-topic",
+  NTFY_TOPIC: "dummy-watchdog-topic-secret",
   GITHUB_OWNER: "example-owner",
   GITHUB_REPO: "esimplus-alert-bot",
   GITHUB_WORKFLOW: "monitor.yml",
@@ -21,24 +26,36 @@ function makeCtx() {
   };
 }
 
-let passed = 0;
-
-async function test(name, fn) {
-  await fn();
-  console.log("PASS:", name);
-  passed++;
+function assertSecurityHeaders(res) {
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(res.headers.get("Referrer-Policy"), "no-referrer");
 }
 
-// 1. Constant-time string comparison
-await test("timingSafeEqualStrings matches equal and rejects unequal/different-length", async () => {
+const realFetch = globalThis.fetch;
+
+test.afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+test("timingSafeEqualStrings matches equal and rejects unequal/different-length", async () => {
   assert.equal(await timingSafeEqualStrings("abc123", "abc123"), true);
   assert.equal(await timingSafeEqualStrings("abc123", "abc124"), false);
   assert.equal(await timingSafeEqualStrings("abc", "abc123"), false);
   assert.equal(await timingSafeEqualStrings("", "abc"), false);
 });
 
-// 2. deriveNewestUS prefers explicit fields & falls back safely excluding PR/CA
-await test("deriveNewestUS prefers explicit state fields and excludes PR/CA in fallback", async () => {
+test("redactSecrets masks GITHUB_PAT, ADMIN_TOKEN, and NTFY_TOPIC", () => {
+  const leaked = `Failed auth ${ENV.GITHUB_PAT} bearer ${ENV.ADMIN_TOKEN} topic=${ENV.NTFY_TOPIC}`;
+  const clean = redactSecrets(leaked, ENV);
+  assert.ok(!clean.includes(ENV.GITHUB_PAT));
+  assert.ok(!clean.includes(ENV.ADMIN_TOKEN));
+  assert.ok(!clean.includes(ENV.NTFY_TOPIC));
+  assert.equal(clean, "Failed auth [REDACTED] bearer [REDACTED] topic=[REDACTED]");
+});
+
+test("deriveNewestUS prefers explicit state fields and excludes PR/CA in fallback", () => {
   const explicit = deriveNewestUS({
     newestUS: "+1 478-887-0168",
     newestUSCreatedAt: "2026-12-02T04:03:04.000000Z",
@@ -48,18 +65,15 @@ await test("deriveNewestUS prefers explicit state fields and excludes PR/CA in f
 
   const fallback = deriveNewestUS({
     seen: {
-      "19396090018": "2026-12-02T04:03:06.000000Z", // PR
-      "14503283794": "2026-12-02T00:03:09.000000Z", // CA
-      "14788870168": "2026-12-02T04:03:04.000000Z", // US
+      "19396090018": "2026-12-02T04:03:06.000000Z",
+      "14503283794": "2026-12-02T00:03:09.000000Z",
+      "14788870168": "2026-12-02T04:03:04.000000Z",
     },
   });
   assert.equal(fallback.newestUS, "+1 478-887-0168");
 });
 
-const realFetch = globalThis.fetch;
-
-// 3. GET /health returns expected JSON without leaking secrets
-await test("GET /health returns clean JSON and leaks zero secrets", async () => {
+test("GET /health returns clean JSON, security headers, and zero secrets", async () => {
   const recent = new Date(Date.now() - 20 * 60_000).toISOString();
   globalThis.fetch = async (url, init) => {
     assert.equal(init.headers["X-GitHub-Api-Version"], "2026-03-10");
@@ -83,8 +97,9 @@ await test("GET /health returns clean JSON and leaks zero secrets", async () => 
       }],
     }), { status: 200 });
   };
-  const res = await worker.fetch(new Request("https://example.workers.dev/health"), ENV);
+  const res = await worker.fetch(new Request("https://placeholder.example/health"), ENV);
   assert.equal(res.status, 200);
+  assertSecurityHeaders(res);
   const text = await res.text();
   assert.ok(!text.includes(ENV.GITHUB_PAT));
   assert.ok(!text.includes(ENV.ADMIN_TOKEN));
@@ -97,10 +112,10 @@ await test("GET /health returns clean JSON and leaks zero secrets", async () => 
   assert.equal(data.lastWorkflowRun.id, 999);
 });
 
-// 4. POST /test-alert rejects missing/wrong token with 401 and dispatches with 200
-await test("POST /test-alert enforces Bearer auth and sends return_run_details=true", async () => {
-  const unauth = await worker.fetch(new Request("https://example.workers.dev/test-alert", { method: "POST" }), ENV);
+test("POST /test-alert enforces Bearer auth, sets security headers, and sends return_run_details=true", async () => {
+  const unauth = await worker.fetch(new Request("https://placeholder.example/test-alert", { method: "POST" }), ENV);
   assert.equal(unauth.status, 401);
+  assertSecurityHeaders(unauth);
 
   let sentBody = null;
   globalThis.fetch = async (url, init) => {
@@ -116,13 +131,14 @@ await test("POST /test-alert enforces Bearer auth and sends return_run_details=t
   };
 
   const authed = await worker.fetch(
-    new Request("https://example.workers.dev/test-alert", {
+    new Request("https://placeholder.example/test-alert", {
       method: "POST",
       headers: { Authorization: `Bearer ${ENV.ADMIN_TOKEN}` },
     }),
     ENV
   );
   assert.equal(authed.status, 200);
+  assertSecurityHeaders(authed);
   const body = await authed.json();
   assert.equal(body.dispatched, true);
   assert.equal(body.workflow_run_id, 424242);
@@ -131,8 +147,7 @@ await test("POST /test-alert enforces Bearer auth and sends return_run_details=t
   assert.equal(sentBody.inputs.send_test_alert, "true");
 });
 
-// 5. Duplicate-run guard skips dispatch when a run is in_progress
-await test("scheduled drop-window skips dispatch if a workflow run is already in_progress", async () => {
+test("scheduled drop-window skips dispatch if a workflow run is already in_progress", async () => {
   let dispatchCalled = false;
   globalThis.fetch = async (url) => {
     if (String(url).includes("/runs")) {
@@ -147,8 +162,7 @@ await test("scheduled drop-window skips dispatch if a workflow run is already in
   assert.equal(dispatchCalled, false);
 });
 
-// 6. Dead-Man's-Switch alerts via ntfy.sh when lastSuccessAt > 5h old
-await test("off-hour cron fires Watchdog alert when state is >5h stale", async () => {
+test("off-hour cron fires Watchdog alert when state is >5h stale", async () => {
   const ntfyCalls = [];
   const staleIso = new Date(Date.now() - 6.2 * 3_600_000).toISOString();
   globalThis.fetch = async (url, init) => {
@@ -175,8 +189,7 @@ await test("off-hour cron fires Watchdog alert when state is >5h stale", async (
   assert.equal(ntfyCalls[0].priority, 4);
 });
 
-// 7. Dispatch failure retries once and fires ntfy.sh self-alert
-await test("dispatch failure retries once and fires ntfy.sh failure alert", async () => {
+test("dispatch failure retries once, fires redacted ntfy alert, and returns sanitized 502", async () => {
   const ntfyCalls = [];
   let dispatchAttempts = 0;
   globalThis.fetch = async (url, init) => {
@@ -186,28 +199,31 @@ await test("dispatch failure retries once and fires ntfy.sh failure alert", asyn
     }
     if (String(url).includes("/dispatches")) {
       dispatchAttempts++;
-      return new Response('{"message":"Bad credentials"}', { status: 401 });
+      return new Response(`{"message":"Bad credentials ${ENV.GITHUB_PAT}"}`, { status: 401 });
     }
     throw new Error("Unexpected URL: " + url);
   };
   const res = await worker.fetch(
-    new Request("https://example.workers.dev/test-alert", {
+    new Request("https://placeholder.example/test-alert", {
       method: "POST",
       headers: { Authorization: `Bearer ${ENV.ADMIN_TOKEN}` },
     }),
     ENV
   );
   assert.equal(res.status, 502);
+  assertSecurityHeaders(res);
+  const body = await res.json();
+  assert.equal(body.error, "upstream_dispatch_failed");
+  assert.ok(!JSON.stringify(body).includes(ENV.GITHUB_PAT));
   assert.equal(dispatchAttempts, 2);
   assert.equal(ntfyCalls.length, 1);
   assert.equal(ntfyCalls[0].title, "eSIM Trigger Failed: HTTP 401");
+  assert.ok(!ntfyCalls[0].message.includes(ENV.GITHUB_PAT));
+  assert.ok(ntfyCalls[0].message.includes("[REDACTED]"));
 });
 
-// 8. Unknown route returns 404
-await test("unknown route returns 404", async () => {
-  const res = await worker.fetch(new Request("https://example.workers.dev/unknown"), ENV);
+test("unknown route returns 404 with security headers", async () => {
+  const res = await worker.fetch(new Request("https://placeholder.example/unknown"), ENV);
   assert.equal(res.status, 404);
+  assertSecurityHeaders(res);
 });
-
-globalThis.fetch = realFetch;
-console.log(`\nAll ${passed} Worker tests passed!`);

@@ -28,6 +28,17 @@ const NON_US_NANP_PREFIXES = new Set([
   "1819", "1825", "1867", "1873", "1902", "1905",
 ]);
 
+export function redactSecrets(text, env = {}) {
+  let out = String(text ?? "");
+  const secrets = [env?.NTFY_TOPIC, env?.GITHUB_PAT, env?.ADMIN_TOKEN];
+  for (const secret of secrets) {
+    if (typeof secret === "string" && secret.trim().length > 0) {
+      out = out.split(secret.trim()).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
 function logJson(level, event, details = {}) {
   const entry = {
     ts: new Date().toISOString(),
@@ -78,6 +89,9 @@ function jsonResponse(data, status = 200) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Robots-Tag": "noindex, nofollow",
+      "Referrer-Policy": "no-referrer",
     },
   });
 }
@@ -186,7 +200,7 @@ async function sendNtfyAlert(env, { title, message, priority = 4, tags = ["warni
   } catch (err) {
     logJson("error", "ntfy_network_error", {
       title,
-      error: err instanceof Error ? err.message : String(err),
+      error: redactSecrets(err instanceof Error ? err.message : String(err), env),
     });
     return { ok: false, status: 0 };
   }
@@ -197,7 +211,7 @@ async function fetchWorkflowRuns(env, perPage = 5) {
   const url = `${GITHUB_API_BASE}/repos/${cfg.owner}/${cfg.repo}/actions/workflows/${cfg.workflow}/runs?per_page=${perPage}`;
   const res = await fetch(url, { headers: githubHeaders(env) });
   if (!res.ok) {
-    const errText = (await res.text()).slice(0, 200);
+    const errText = redactSecrets((await res.text()).slice(0, 200), env);
     return { ok: false, status: res.status, runs: [], error: errText };
   }
   const data = await res.json();
@@ -216,7 +230,7 @@ async function fetchStateFile(env) {
     headers: githubHeaders(env, "application/vnd.github.raw+json"),
   });
   if (!res.ok) {
-    const errText = (await res.text()).slice(0, 200);
+    const errText = redactSecrets((await res.text()).slice(0, 200), env);
     return { ok: false, status: res.status, state: null, error: errText };
   }
   const state = await res.json();
@@ -329,7 +343,7 @@ async function dispatchWorkflow(env, { mode = "single", sendTestAlert = false, c
         };
       }
 
-      lastErrBody = (await res.text()).replace(/\s+/g, " ").slice(0, 200);
+      lastErrBody = redactSecrets((await res.text()).replace(/\s+/g, " ").slice(0, 200), env);
       logJson("error", "dispatch_attempt_failed", {
         attempt,
         status: res.status,
@@ -339,7 +353,7 @@ async function dispatchWorkflow(env, { mode = "single", sendTestAlert = false, c
       });
     } catch (err) {
       lastStatus = 0;
-      lastErrBody = err instanceof Error ? err.message : String(err);
+      lastErrBody = redactSecrets(err instanceof Error ? err.message : String(err), env);
       logJson("error", "dispatch_network_error", { attempt, source, mode, error: lastErrBody });
     }
 
@@ -440,7 +454,7 @@ async function handleHealth(env) {
     return jsonResponse(
       {
         ok: false,
-        error: `Failed to fetch ${cfg.statePath}`,
+        error: "upstream_state_unavailable",
         githubStatus: stateRes.status,
       },
       502
@@ -513,7 +527,7 @@ export default {
         source: "http_test_alert",
       });
       if (!res.ok) {
-        return jsonResponse(res, 502);
+        return jsonResponse({ dispatched: false, status: res.status, error: "upstream_dispatch_failed" }, 502);
       }
       return jsonResponse({
         dispatched: true,
@@ -536,7 +550,7 @@ export default {
         source: "http_trigger",
       });
       if (!res.ok) {
-        return jsonResponse(res, 502);
+        return jsonResponse({ dispatched: false, status: res.status, error: "upstream_dispatch_failed" }, 502);
       }
       return jsonResponse(res);
     }
