@@ -84,7 +84,20 @@ RSC_HEADERS = {
 MAX_ALERT_AGE_HOURS = 6
 MAX_ALERTS_PER_SWEEP = 8
 SEEN_RETENTION_DAYS = 60
-STALE_DOUBLE_TAP_DELAY_SEC = 2.5
+STALE_DOUBLE_TAP_DELAY_SEC = 3.0
 FAILURE_ALERT_THRESHOLD = 5
 DROP_UTC_HOURS = (0, 4, 8, 12, 16, 20)
 NTFY_ENDPOINT = "https://ntfy.sh/"
+
+# Priority order for ThreadPoolExecutor submission (highest-value routes enter workers first)
+ROUTE_PRIORITY_ORDER = (
+    "united-states",
+    "canada",
+    "united-kingdom",
+    "australia",
+    "main",
+    "finland",
+    "poland",
+    "netherlands",
+    "brazil",
+)

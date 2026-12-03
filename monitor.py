@@ -28,7 +28,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import (
     BASE_URL,
@@ -38,6 +38,7 @@ from config import (
     MAX_ALERTS_PER_SWEEP,
     MONITORED_ROUTES,
     NTFY_ENDPOINT,
+    ROUTE_PRIORITY_ORDER,
     RSC_HEADERS,
     SEEN_RETENTION_DAYS,
     STALE_DOUBLE_TAP_DELAY_SEC,
@@ -300,9 +301,46 @@ def extract_national_digits(phone_number: str, dial_code: str) -> str:
 def parse_iso_utc(iso_str: str) -> Optional[datetime]:
     try:
         cleaned = iso_str.replace("Z", "+00:00")
-        return datetime.fromisoformat(cleaned).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def is_strictly_newer_iso(candidate_iso: Optional[str], existing_iso: Optional[str]) -> bool:
+    """Return True iff candidate_iso parses to a UTC datetime strictly newer than existing_iso.
+
+    Prevents stale multi-pod flip-flops AND avoids raw ISO string pitfalls
+    (e.g. '2026-12-03T08:03:19Z' vs '2026-12-03T08:03:19.000000Z').
+    """
+    if not candidate_iso:
+        return False
+    cand_dt = parse_iso_utc(candidate_iso)
+    if cand_dt is None:
+        return False
+    if not existing_iso:
+        return True
+    exist_dt = parse_iso_utc(existing_iso)
+    if exist_dt is None:
+        return True
+    return cand_dt > exist_dt
+
+
+_ROUTE_PRIORITY_INDEX: Dict[str, int] = {
+    key: idx for idx, key in enumerate(ROUTE_PRIORITY_ORDER)
+}
+
+
+def sort_routes_by_priority(
+    routes: List[Tuple[str, str, bool]],
+) -> List[Tuple[str, str, bool]]:
+    """Order routes so highest-value markets enter the 4-worker thread pool first."""
+    return sorted(
+        routes,
+        key=lambda item: (_ROUTE_PRIORITY_INDEX.get(item[0], len(_ROUTE_PRIORITY_INDEX)), item[0]),
+    )
 
 
 def format_freshness(created_at_iso: str, now_utc: Optional[datetime] = None) -> Tuple[str, str]:
@@ -800,6 +838,89 @@ def merge_numbers(results: List[FetchResult]) -> Dict[str, PhoneNumber]:
 # Core Sweep Processing & Alerts
 # ---------------------------------------------------------------------------
 
+def stream_route_alerts(
+    res: FetchResult,
+    state: Dict[str, Any],
+    state_path: Path,
+    topic: str,
+    dry_run: bool = False,
+    remaining_alert_budget: int = MAX_ALERTS_PER_SWEEP,
+    now_utc_override: Optional[datetime] = None,
+) -> Tuple[int, int]:
+    """Stream fresh allowlisted alerts immediately as a single route finishes on the main thread.
+
+    Enforces Shield 1 (6h freshness), Shield 3 (shared per-cycle alert budget),
+    and Shield 4 (immediate in-memory dedup) without waiting for slower routes.
+    Returns: (newly_seen_count, alerts_sent_count)
+    """
+    if not res.ok:
+        return 0, 0
+    seen: Dict[str, str] = state["seen"]
+    # First-run bootstrap stays silent across the full merged set in process_results()
+    if len(seen) == 0:
+        return 0, 0
+
+    now_utc = now_utc_override or datetime.now(timezone.utc)
+    fresh_allowlisted: List[Tuple[PhoneNumber, CountryConfig]] = []
+    newly_seen_count = 0
+    skipped_old_count = 0
+
+    for num in res.numbers:
+        if num.phone_number not in seen:
+            seen[num.phone_number] = num.created_at
+            newly_seen_count += 1
+            matched = match_target_country(num)
+            if matched is not None:
+                _, cfg = matched
+                if is_fresh_for_alert(num.created_at, now_utc=now_utc):
+                    fresh_allowlisted.append((num, cfg))
+                else:
+                    skipped_old_count += 1
+
+    if skipped_old_count > 0:
+        log(f"Skipped {skipped_old_count} old/unseeded numbers on [{res.route_key}] (>{MAX_ALERT_AGE_HOURS}h)")
+
+    alerts_sent = 0
+    budget = max(0, int(remaining_alert_budget))
+    if fresh_allowlisted and budget > 0:
+        total_fresh = len(fresh_allowlisted)
+        if total_fresh > budget:
+            fresh_allowlisted.sort(key=lambda pair: pair[0].created_at, reverse=True)
+            log(
+                f"WARN: Cycle burst budget reached on [{res.route_key}] ({total_fresh} fresh > {budget} remaining); "
+                f"capping push alerts to top {budget} newest (all {total_fresh} saved to state)."
+            )
+            fresh_allowlisted = fresh_allowlisted[:budget]
+
+        fresh_allowlisted.sort(key=lambda pair: pair[0].created_at)
+        log(f"NEW ALLOWLISTED DROPS DETECTED (streamed [{res.route_key}]): {len(fresh_allowlisted)}")
+        for num, cfg in fresh_allowlisted:
+            payload = build_number_alert_payload(topic, num, cfg, now_utc=now_utc, is_test=False)
+            send_ntfy(payload, dry_run=dry_run)
+            alerts_sent += 1
+            if len(fresh_allowlisted) > 1:
+                time.sleep(0.35)
+    elif fresh_allowlisted and budget == 0:
+        log(
+            f"WARN: Shared per-cycle alert cap ({MAX_ALERTS_PER_SWEEP}) exhausted; "
+            f"recorded {len(fresh_allowlisted)} additional fresh numbers from [{res.route_key}] silently."
+        )
+
+    # Persist immediately on real alert so no alerted number can be lost if the process is interrupted
+    if alerts_sent > 0:
+        us_nums = [n for n in res.numbers if n.country_code == "US" or n.slug == "united-states"]
+        if us_nums:
+            newest_us = max(us_nums, key=lambda n: parse_iso_utc(n.created_at) or datetime.min.replace(tzinfo=timezone.utc))
+            if is_strictly_newer_iso(newest_us.created_at, state.get("newestUSCreatedAt")):
+                state["newestUS"] = newest_us.friendly_phone_number
+                state["newestUSCreatedAt"] = newest_us.created_at
+        state["lastSuccessAt"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not dry_run:
+            save_state(state_path, state)
+
+    return newly_seen_count, alerts_sent
+
+
 def process_results(
     results: List[FetchResult],
     state: Dict[str, Any],
@@ -810,6 +931,9 @@ def process_results(
     active_phones: Optional[set[str]] = None,
     allow_prune: bool = False,
     now_utc_override: Optional[datetime] = None,
+    already_streamed_routes: Optional[set[str]] = None,
+    streamed_new_count: int = 0,
+    cycle_alerts_already_sent: int = 0,
 ) -> Tuple[bool, Dict[str, PhoneNumber]]:
     """Process one batch of FetchResults, send alerts, update state when needed.
 
@@ -823,11 +947,13 @@ def process_results(
     4. Immediate in-memory deduplication: every discovered number is inserted
        into `state["seen"]` immediately so subsequent ticks cannot re-alert.
 
+    Routes listed in `already_streamed_routes` are NEVER double-processed for alerts.
+
     Returns: (state_modified, merged_numbers)
     """
     now_utc = now_utc_override or datetime.now(timezone.utc)
     ok_results = [r for r in results if r.ok]
-    state_dirty = False
+    state_dirty = streamed_new_count > 0
 
     if not ok_results:
         state["consecutiveFailures"] = int(state.get("consecutiveFailures", 0)) + 1
@@ -860,12 +986,12 @@ def process_results(
     # At least one route succeeded
     merged = merge_numbers(ok_results)
     max_rendered = max((r.rendered_at_ms for r in ok_results if r.rendered_at_ms), default=None)
-    us_nums = sorted(
-        [n for n in merged.values() if n.country_code == "US" or n.slug == "united-states"],
-        key=lambda n: n.created_at,
-        reverse=True,
+    us_nums = [n for n in merged.values() if n.country_code == "US" or n.slug == "united-states"]
+    newest_us_obj = (
+        max(us_nums, key=lambda n: parse_iso_utc(n.created_at) or datetime.min.replace(tzinfo=timezone.utc))
+        if us_nums
+        else None
     )
-    newest_us_obj = us_nums[0] if us_nums else None
 
     # Recovery notification
     if state.get("alertedDown", False):
@@ -928,12 +1054,16 @@ def process_results(
         log(f"Seeded {len(seen)} numbers on first run. Newest US: {newest_us_str}")
         return True, merged
 
-    # Detect newly added numbers (Shields 1, 3, and 4)
+    # Detect newly added numbers ONLY from routes not already streamed in this cycle
+    streamed_set = already_streamed_routes or set()
+    unstreamed_ok = [r for r in ok_results if r.route_key not in streamed_set]
+    unstreamed_merged = merge_numbers(unstreamed_ok) if unstreamed_ok else {}
+
     fresh_allowlisted: List[Tuple[PhoneNumber, CountryConfig]] = []
-    newly_seen_count = 0
+    newly_seen_count = streamed_new_count
     skipped_old_count = 0
 
-    for phone, num in merged.items():
+    for phone, num in unstreamed_merged.items():
         if phone not in seen:
             # Shield 4: Immediate in-memory deduplication (alerted or skipped)
             seen[phone] = num.created_at
@@ -950,16 +1080,17 @@ def process_results(
     if skipped_old_count > 0:
         log(f"Skipped {skipped_old_count} old/unseeded numbers (>{MAX_ALERT_AGE_HOURS}h)")
 
-    # Shield 3: Sweep burst circuit-breaker (cap individual push alerts at MAX_ALERTS_PER_SWEEP)
-    if fresh_allowlisted:
+    # Shield 3: Sweep burst circuit-breaker (respecting shared per-cycle alert budget)
+    remaining_budget = max(0, MAX_ALERTS_PER_SWEEP - int(cycle_alerts_already_sent))
+    if fresh_allowlisted and remaining_budget > 0:
         total_fresh = len(fresh_allowlisted)
-        if total_fresh > MAX_ALERTS_PER_SWEEP:
+        if total_fresh > remaining_budget:
             fresh_allowlisted.sort(key=lambda pair: pair[0].created_at, reverse=True)
             log(
-                f"WARN: Burst cap reached ({total_fresh} fresh drops > {MAX_ALERTS_PER_SWEEP}); "
-                f"capping push alerts to top {MAX_ALERTS_PER_SWEEP} newest (all {total_fresh} saved to state)."
+                f"WARN: Burst cap reached ({total_fresh} fresh drops > {remaining_budget}); "
+                f"capping push alerts to top {remaining_budget} newest (all {total_fresh} saved to state)."
             )
-            fresh_allowlisted = fresh_allowlisted[:MAX_ALERTS_PER_SWEEP]
+            fresh_allowlisted = fresh_allowlisted[:remaining_budget]
 
         # Dispatch oldest-to-newest so absolute newest sits at top of Android notification shade
         fresh_allowlisted.sort(key=lambda pair: pair[0].created_at)
@@ -979,11 +1110,8 @@ def process_results(
     if newly_seen_count > 0 or pruned > 0:
         state_dirty = True
 
-    # Keep newestUS and lastSuccessAt fresh (heartbeat at 3.5h so 5h Cloudflare Watchdog never false-alarms)
-    if newest_us_obj and (
-        state.get("newestUS") != newest_us_obj.friendly_phone_number
-        or state.get("newestUSCreatedAt") != newest_us_obj.created_at
-    ):
+    # Datetime-monotonic newestUS guard (never flips backwards on stale multi-pod responses)
+    if newest_us_obj and is_strictly_newer_iso(newest_us_obj.created_at, state.get("newestUSCreatedAt")):
         state["newestUS"] = newest_us_obj.friendly_phone_number
         state["newestUSCreatedAt"] = newest_us_obj.created_at
         state_dirty = True
@@ -1026,13 +1154,15 @@ def send_live_test_alert(merged: Dict[str, PhoneNumber], topic: str, dry_run: bo
 def run_parallel_sweep(
     fetcher: MultiTierFetcher,
     routes: List[Tuple[str, str, bool]],
+    on_route_result: Optional[Callable[[FetchResult], None]] = None,
 ) -> List[FetchResult]:
-    """Fetch selected routes in parallel (max 4 workers for polite concurrency)."""
+    """Fetch selected routes in priority order (max 4 workers) with optional per-route streaming callback."""
+    ordered_routes = sort_routes_by_priority(routes)
     results: List[FetchResult] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(routes))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ordered_routes))) as pool:
         future_map = {
             pool.submit(fetcher.fetch_route, key, path, True): key
-            for key, path, _ in routes
+            for key, path, _ in ordered_routes
         }
         for fut in concurrent.futures.as_completed(future_map):
             res = fut.result()
@@ -1043,6 +1173,8 @@ def run_parallel_sweep(
                     f"{res.bytes_len}B | {res.elapsed_ms}ms | cache={res.x_nextjs_cache} | "
                     f"nums={len(res.numbers)} | renderedAt={res.rendered_at_ms}"
                 )
+            if on_route_result is not None:
+                on_route_result(res)
     return results
 
 
@@ -1147,8 +1279,34 @@ def run_drop_window(
         f"{len(MONITORED_ROUTES)} routes (allow_ip_handoff={allow_ip_handoff})..."
     )
 
-    # Initial full sweep
-    results = run_parallel_sweep(fetcher, MONITORED_ROUTES)
+    def _make_cycle_streamer() -> Tuple[Callable[[FetchResult], None], Dict[str, Any]]:
+        tracker: Dict[str, Any] = {
+            "streamed_keys": set(),
+            "new_count": 0,
+            "alerts_sent": 0,
+        }
+
+        def _on_res(res: FetchResult) -> None:
+            if not res.ok or len(state["seen"]) == 0:
+                return
+            rem_budget = max(0, MAX_ALERTS_PER_SWEEP - tracker["alerts_sent"])
+            n_new, n_sent = stream_route_alerts(
+                res,
+                state,
+                state_path,
+                topic,
+                dry_run=dry_run,
+                remaining_alert_budget=rem_budget,
+            )
+            tracker["streamed_keys"].add(res.route_key)
+            tracker["new_count"] += n_new
+            tracker["alerts_sent"] += n_sent
+
+        return _on_res, tracker
+
+    # Initial full sweep (with immediate per-route streaming once seeded)
+    init_cb, init_tracker = _make_cycle_streamer()
+    results = run_parallel_sweep(fetcher, MONITORED_ROUTES, on_route_result=init_cb)
 
     # Track latest live phone set per route so partial cycles NEVER prune other routes' live numbers
     live_phones_by_route: Dict[str, set[str]] = {}
@@ -1159,7 +1317,18 @@ def run_drop_window(
     if allow_ip_handoff and is_burned_ip(results):
         ok_only = [r for r in results if r.ok]
         if ok_only:
-            process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run, allow_prune=False)
+            process_results(
+                ok_only,
+                state,
+                state_path,
+                topic,
+                fetcher.active_tier,
+                dry_run=dry_run,
+                allow_prune=False,
+                already_streamed_routes=init_tracker["streamed_keys"],
+                streamed_new_count=init_tracker["new_count"],
+                cycle_alerts_already_sent=init_tracker["alerts_sent"],
+            )
         rem_min = compute_remaining_minutes(deadline - time.time(), "drop-window")
         log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
         write_github_output(True, rem_min)
@@ -1176,6 +1345,9 @@ def run_drop_window(
         dry_run=dry_run,
         active_phones=all_live,
         allow_prune=all_routes_known,
+        already_streamed_routes=init_tracker["streamed_keys"],
+        streamed_new_count=init_tracker["new_count"],
+        cycle_alerts_already_sent=init_tracker["alerts_sent"],
     )
 
     if send_test and merged:
@@ -1216,7 +1388,8 @@ def run_drop_window(
             continue
 
         cycle += 1
-        cycle_results = run_parallel_sweep(fetcher, due_routes)
+        cycle_cb, cycle_tracker = _make_cycle_streamer()
+        cycle_results = run_parallel_sweep(fetcher, due_routes, on_route_result=cycle_cb)
         for r in cycle_results:
             if r.ok:
                 live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
@@ -1230,7 +1403,18 @@ def run_drop_window(
                 consecutive_burned_sweeps += 1
                 ok_only = [r for r in cycle_results if r.ok]
                 if ok_only:
-                    process_results(ok_only, state, state_path, topic, fetcher.active_tier, dry_run=dry_run, allow_prune=False)
+                    process_results(
+                        ok_only,
+                        state,
+                        state_path,
+                        topic,
+                        fetcher.active_tier,
+                        dry_run=dry_run,
+                        allow_prune=False,
+                        already_streamed_routes=cycle_tracker["streamed_keys"],
+                        streamed_new_count=cycle_tracker["new_count"],
+                        cycle_alerts_already_sent=cycle_tracker["alerts_sent"],
+                    )
                 rem_sec = deadline - time.time()
                 if consecutive_burned_sweeps >= 2 and rem_sec >= 180.0:
                     rem_min = compute_remaining_minutes(rem_sec, "drop-window")
@@ -1248,7 +1432,7 @@ def run_drop_window(
                 continue
             consecutive_burned_sweeps = 0
 
-        # Pass cumulative live set across all 7 routes so partial cycles never evict live numbers
+        # Pass cumulative live set across all routes so partial cycles never evict live numbers
         all_live = set().union(*live_phones_by_route.values()) if live_phones_by_route else set()
         all_routes_known = len(live_phones_by_route) == len(MONITORED_ROUTES)
         process_results(
@@ -1260,6 +1444,9 @@ def run_drop_window(
             dry_run=dry_run,
             active_phones=all_live,
             allow_prune=all_routes_known,
+            already_streamed_routes=cycle_tracker["streamed_keys"],
+            streamed_new_count=cycle_tracker["new_count"],
+            cycle_alerts_already_sent=cycle_tracker["alerts_sent"],
         )
 
         post_ts = time.time()

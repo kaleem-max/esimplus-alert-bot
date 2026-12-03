@@ -41,7 +41,7 @@ flowchart LR
 1. **Hard 6-Hour Freshness Gate (`MAX_ALERT_AGE_HOURS = 6`):** Old or unparseable numbers are silently recorded into `state/seen.json` without alerting.
 2. **Live-Safe 60-Day Pruning (`allow_prune` Guard):** Prunes entries older than 60 days only when all monitored routes succeed cleanly and never removes currently live numbers.
 3. **8-Alert Burst Cap (`MAX_ALERTS_PER_SWEEP = 8`):** Caps single-sweep notifications to the top `8` newest lines (dispatched oldest-to-newest so the newest lands on top) while saving `100%` of discovered numbers.
-4. **3-Runner Fresh-IP Relay + ISR `STALE` Double-Tap:** Polls tightly at Next.js's 60s ISR boundary (`renderedAt + 61.5s`), immediately double-taps `2.5s` after any `x-nextjs-cache: STALE` response, and hands off remaining drop-window minutes to a fresh Azure runner IP if both critical routes (`main`, `united-states`) hit Cloudflare `403`.
+4. **3-Runner Fresh-IP Relay, Priority Streaming & ISR `STALE` Double-Tap:** Submits due routes in priority order (`united-states`, `canada`, `united-kingdom`, `australia`, `main` ahead of secondary EU/BR routes), streams `ntfy.sh` alerts immediately as each route finishes (`as_completed`), enforces datetime-monotonic `newestUS` tracking against stale multi-pod timestamps, double-taps `3.0s` after any `x-nextjs-cache: STALE` response, and hands off remaining drop-window minutes to a fresh Azure runner IP if both critical routes (`main`, `united-states`) hit Cloudflare `403`.
 
 ---
 

@@ -3,6 +3,8 @@
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,7 +13,9 @@ from unittest import mock
 from config import (
     MAX_ALERT_AGE_HOURS,
     MAX_ALERTS_PER_SWEEP,
+    ROUTE_PRIORITY_ORDER,
     SEEN_RETENTION_DAYS,
+    STALE_DOUBLE_TAP_DELAY_SEC,
     TARGET_COUNTRIES,
 )
 from monitor import (
@@ -24,6 +28,7 @@ from monitor import (
     format_freshness,
     is_burned_ip,
     is_fresh_for_alert,
+    is_strictly_newer_iso,
     load_state,
     match_target_country,
     parse_rsc_payload,
@@ -31,7 +36,10 @@ from monitor import (
     prune_seen,
     redact_secrets,
     run_drop_window,
+    run_parallel_sweep,
     run_single_mode,
+    sort_routes_by_priority,
+    stream_route_alerts,
 )
 
 
@@ -414,6 +422,193 @@ class TestEsimMonitor(unittest.TestCase):
             out_text = gh_out.read_text(encoding="utf-8")
             self.assertIn("retry_needed=false\n", out_text)
             self.assertIn("remaining_minutes=0\n", out_text)
+
+    def test_route_priority_ordering_and_stale_double_tap_delay(self):
+        self.assertEqual(STALE_DOUBLE_TAP_DELAY_SEC, 3.0)
+        shuffled = [
+            ("brazil", "/temporary-numbers/brazil", False),
+            ("poland", "/temporary-numbers/poland", False),
+            ("netherlands", "/temporary-numbers/netherlands", False),
+            ("finland", "/temporary-numbers/finland", False),
+            ("main", "/temporary-numbers", True),
+            ("australia", "/temporary-numbers/australia", False),
+            ("united-kingdom", "/temporary-numbers/united-kingdom", False),
+            ("canada", "/temporary-numbers/canada", False),
+            ("united-states", "/temporary-numbers/united-states", True),
+        ]
+        ordered = sort_routes_by_priority(shuffled)
+        ordered_keys = [r[0] for r in ordered]
+        self.assertEqual(tuple(ordered_keys), ROUTE_PRIORITY_ORDER)
+        # First 5 must be US, CA, GB, AU, main ahead of EU/BR secondary routes
+        self.assertEqual(ordered_keys[:5], ["united-states", "canada", "united-kingdom", "australia", "main"])
+        # Unknown route sorts cleanly at the tail
+        self.assertEqual(
+            [r[0] for r in sort_routes_by_priority([("sweden", "/s", False), ("united-states", "/us", True)])],
+            ["united-states", "sweden"],
+        )
+
+    def test_monotonic_newest_us_rejects_stale_and_equal_format_variants(self):
+        self.assertFalse(is_strictly_newer_iso("2026-12-03T04:03:04Z", "2026-12-03T08:03:19.000000Z"))
+        self.assertTrue(is_strictly_newer_iso("2026-12-03T08:03:19Z", "2026-12-03T04:03:04.000000Z"))
+        # Same instant with different fractional-second formatting must NOT trigger a dirty update
+        self.assertFalse(is_strictly_newer_iso("2026-12-03T08:03:19Z", "2026-12-03T08:03:19.000000Z"))
+        self.assertFalse(is_strictly_newer_iso("2026-12-03T08:03:19.000000Z", "2026-12-03T08:03:19Z"))
+        self.assertTrue(is_strictly_newer_iso("2026-12-03T08:03:19Z", None))
+
+        now = datetime(2026, 12, 3, 8, 25, 0, tzinfo=timezone.utc)
+        stale_pod_us = PhoneNumber(
+            "15417170535", "US", "united-states", "2026-12-03T04:03:04.000000Z", "+1 541-717-0535", "telnyx", "main"
+        )
+        equal_fmt_us = PhoneNumber(
+            "13605509856", "US", "united-states", "2026-12-03T08:03:19Z", "+1 360-550-9856", "telnyx", "united-states"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["15417170535"] = "2026-12-03T04:03:04.000000Z"
+            state["seen"]["13605509856"] = "2026-12-03T08:03:19.000000Z"
+            state["newestUS"] = "+1 360-550-9856"
+            state["newestUSCreatedAt"] = "2026-12-03T08:03:19.000000Z"
+            state["lastSuccessAt"] = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            res = [
+                FetchResult("main", "u1", 200, "tier1_curl_cffi", 100000, 80, None, "HIT", 1796185667259, [stale_pod_us]),
+                FetchResult("united-states", "u2", 200, "tier1_curl_cffi", 100000, 80, None, "HIT", 1796185667259, [equal_fmt_us]),
+            ]
+            dirty, _ = process_results(
+                res, state, sp, "dummy-topic", "tier1_curl_cffi",
+                dry_run=True, allow_prune=False, now_utc_override=now,
+            )
+            self.assertFalse(dirty)
+            self.assertEqual(state["newestUS"], "+1 360-550-9856")
+            self.assertEqual(state["newestUSCreatedAt"], "2026-12-03T08:03:19.000000Z")
+
+    def test_streaming_dispatches_fast_us_before_slow_poland_without_duplicates(self):
+        now = datetime(2026, 12, 3, 8, 10, 0, tzinfo=timezone.utc)
+        fresh_ts = (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        us_num = PhoneNumber("13605509856", "US", "united-states", fresh_ts, "+1 360-550-9856", "telnyx", "united-states")
+        us_dup_on_main = PhoneNumber("13605509856", "US", "united-states", fresh_ts, "+1 360-550-9856", "telnyx", "main")
+        pl_num = PhoneNumber("48573568084", "PL", "poland", fresh_ts, "+48 573 568 084", "telnyx", "poland")
+
+        us_alert_sent = threading.Event()
+        events: list[str] = []
+
+        class ControlledFetcher:
+            def fetch_route(self, route: str, path: str, stale_double_tap: bool = True) -> FetchResult:
+                if route == "united-states":
+                    return FetchResult(route, "u1", 200, "tier1_curl_cffi", 100000, 20, None, "HIT", 1796185667259, [us_num])
+                if route == "main":
+                    us_alert_sent.wait(timeout=2.0)
+                    return FetchResult(route, "u2", 200, "tier1_curl_cffi", 100000, 40, None, "HIT", 1796185667259, [us_dup_on_main])
+                # Slow secondary route waits until US alert was already streamed!
+                waited_ok = us_alert_sent.wait(timeout=2.0)
+                events.append(f"poland_unblocked:{waited_ok}")
+                return FetchResult(route, "u3", 200, "tier1_curl_cffi", 100000, 150, None, "HIT", 1796185667259, [pl_num])
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["10000000000"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            streamed_routes: set[str] = set()
+            streamed_new = [0]
+            cycle_sent = [0]
+
+            def fake_send(payload, dry_run=False):
+                events.append(f"alert:{payload['title']}")
+                if "360-550-9856" in payload["title"]:
+                    us_alert_sent.set()
+                return True
+
+            def on_route(res: FetchResult) -> None:
+                rem_budget = max(0, MAX_ALERTS_PER_SWEEP - cycle_sent[0])
+                n_new, n_sent = stream_route_alerts(
+                    res, state, sp, "dummy-topic",
+                    dry_run=False, remaining_alert_budget=rem_budget, now_utc_override=now,
+                )
+                streamed_routes.add(res.route_key)
+                streamed_new[0] += n_new
+                cycle_sent[0] += n_sent
+
+            with mock.patch("monitor.send_ntfy", side_effect=fake_send) as mock_send:
+                results = run_parallel_sweep(
+                    ControlledFetcher(),
+                    [
+                        ("poland", "/temporary-numbers/poland", False),
+                        ("main", "/temporary-numbers", True),
+                        ("united-states", "/temporary-numbers/united-states", True),
+                    ],
+                    on_route_result=on_route,
+                )
+                process_results(
+                    results, state, sp, "dummy-topic", "tier1_curl_cffi",
+                    dry_run=False, allow_prune=False, now_utc_override=now,
+                    already_streamed_routes=streamed_routes,
+                    streamed_new_count=streamed_new[0],
+                    cycle_alerts_already_sent=cycle_sent[0],
+                )
+
+            self.assertTrue(us_alert_sent.is_set())
+            self.assertEqual(mock_send.call_count, 2)
+            self.assertIn("poland_unblocked:True", events)
+            # US alert MUST fire strictly before poland finished & alerted
+            us_idx = next(i for i, e in enumerate(events) if "360-550-9856" in e)
+            pl_idx = next(i for i, e in enumerate(events) if "573 568 084" in e)
+            self.assertLess(us_idx, pl_idx)
+            self.assertEqual(state["newestUS"], "+1 360-550-9856")
+            self.assertEqual(state["newestUSCreatedAt"], fresh_ts)
+
+    def test_streaming_enforces_shared_per_cycle_alert_cap_across_routes(self):
+        now = datetime(2026, 12, 3, 8, 15, 0, tzinfo=timezone.utc)
+        us_nums = [
+            PhoneNumber(
+                f"1360000{i:04d}", "US", "united-states",
+                (now - timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                f"+1 360-000-{i:04d}", "telnyx", "united-states",
+            )
+            for i in range(1, 6)
+        ]
+        ca_nums = [
+            PhoneNumber(
+                f"1418000{i:04d}", "CA", "canada",
+                (now - timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                f"+1 418-000-{i:04d}", "telnyx", "canada",
+            )
+            for i in range(1, 6)
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "seen.json"
+            state = load_state(sp)
+            state["seen"]["10000000000"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            res_us = FetchResult("united-states", "u1", 200, "tier1_curl_cffi", 100000, 30, None, "HIT", 1796185667259, us_nums)
+            res_ca = FetchResult("canada", "u2", 200, "tier1_curl_cffi", 100000, 50, None, "HIT", 1796185667259, ca_nums)
+
+            with mock.patch("monitor.time.sleep"):
+                with mock.patch("monitor.send_ntfy", return_value=True) as mock_send:
+                    n_new_us, n_sent_us = stream_route_alerts(
+                        res_us, state, sp, "dummy-topic",
+                        dry_run=False, remaining_alert_budget=MAX_ALERTS_PER_SWEEP, now_utc_override=now,
+                    )
+                    n_new_ca, n_sent_ca = stream_route_alerts(
+                        res_ca, state, sp, "dummy-topic",
+                        dry_run=False, remaining_alert_budget=MAX_ALERTS_PER_SWEEP - n_sent_us, now_utc_override=now,
+                    )
+                    process_results(
+                        [res_us, res_ca], state, sp, "dummy-topic", "tier1_curl_cffi",
+                        dry_run=False, allow_prune=False, now_utc_override=now,
+                        already_streamed_routes={"united-states", "canada"},
+                        streamed_new_count=n_new_us + n_new_ca,
+                        cycle_alerts_already_sent=n_sent_us + n_sent_ca,
+                    )
+
+            self.assertEqual(n_sent_us, 5)
+            self.assertEqual(n_sent_ca, 3)
+            self.assertEqual(mock_send.call_count, MAX_ALERTS_PER_SWEEP)
+            # All 10 numbers (5 US + 5 CA) must be persisted in state["seen"]
+            for n in us_nums + ca_nums:
+                self.assertIn(n.phone_number, state["seen"])
 
 
 if __name__ == "__main__":
