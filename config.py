@@ -21,7 +21,7 @@ class CountryConfig:
 # ==============================================================================
 # TARGET COUNTRY ALLOWLIST (keyed by exact esimplus.me URL slug)
 # To include Puerto Rico later, simply uncomment the `puerto-rico` line below.
-# Excluded by default: puerto-rico, australia, brazil, israel.
+# Excluded by default: puerto-rico (PR), israel (IL).
 # ==============================================================================
 TARGET_COUNTRIES: Dict[str, CountryConfig] = {
     # Tier 1 — Primary (Max Priority: 5)
@@ -30,9 +30,13 @@ TARGET_COUNTRIES: Dict[str, CountryConfig] = {
     # Tier 2 — High Priority Active Markets (Priority: 4)
     "canada":         CountryConfig("CA", "Canada",         "1",   "\U0001F1E8\U0001F1E6", 4),
     "united-kingdom": CountryConfig("GB", "United Kingdom", "44",  "\U0001F1EC\U0001F1E7", 4),
+    "australia":      CountryConfig("AU", "Australia",      "61",  "\U0001F1E6\U0001F1FA", 4),
     "poland":         CountryConfig("PL", "Poland",         "48",  "\U0001F1F5\U0001F1F1", 4),
     "finland":        CountryConfig("FI", "Finland",        "358", "\U0001F1EB\U0001F1EE", 4),
     "netherlands":    CountryConfig("NL", "Netherlands",    "31",  "\U0001F1F3\U0001F1F1", 4),
+
+    # Tier 3 — Secondary Active Rotating Markets (Priority: 3)
+    "brazil":         CountryConfig("BR", "Brazil",         "55",  "\U0001F1E7\U0001F1F7", 3),
 
     # Future-Proof European Restock Slugs (Priority: 4)
     "sweden":         CountryConfig("SE", "Sweden",         "46",  "\U0001F1F8\U0001F1EA", 4),
@@ -59,9 +63,11 @@ MONITORED_ROUTES = [
     ("united-states",  "/temporary-numbers/united-states",  True),
     ("canada",         "/temporary-numbers/canada",         False),
     ("united-kingdom", "/temporary-numbers/united-kingdom", False),
+    ("australia",      "/temporary-numbers/australia",      False),
     ("poland",         "/temporary-numbers/poland",         False),
     ("finland",        "/temporary-numbers/finland",        False),
     ("netherlands",    "/temporary-numbers/netherlands",    False),
+    ("brazil",         "/temporary-numbers/brazil",         False),
 ]
 
 RSC_HEADERS = {

@@ -90,6 +90,8 @@ class TestEsimMonitor(unittest.TestCase):
             ("14788870168", "1", "4788870168"),
             ("14503283794", "1", "4503283794"),
             ("447520689231", "44", "7520689231"),
+            ("61468126264", "61", "468126264"),
+            ("5513918904841", "55", "13918904841"),
             ("48573568084", "48", "573568084"),
             ("358414007619", "358", "414007619"),
             ("3197010224213", "31", "97010224213"),
@@ -105,13 +107,17 @@ class TestEsimMonitor(unittest.TestCase):
     def test_country_allowlist_and_exclusions(self):
         us = PhoneNumber("14788870168", "US", "united-states", "2026-12-02T04:03:04Z", "+1 478-887-0168", "telnyx")
         se = PhoneNumber("46701234567", "SE", "sweden", "2026-12-02T04:03:04Z", "+46 70 123 45 67", "voximplant")
+        au = PhoneNumber("61468126264", "AU", "australia", "2026-12-02T16:03:05Z", "+61 468 126 264", "telnyx")
+        br = PhoneNumber("5513918904841", "BR", "brazil", "2026-11-30T04:03:02Z", "+55 13 91890-4841", "telnyx")
         pr = PhoneNumber("19396090018", "PR", "puerto-rico", "2026-12-02T04:03:06Z", "+1 939-609-0018", "telnyx")
-        au = PhoneNumber("61468129836", "AU", "australia", "2026-11-29T04:03:02Z", "+61 468 129 836", "telnyx")
+        il = PhoneNumber("972555070052", "IL", "israel", "2026-12-02T04:03:06Z", "+972 55-507-0052", "telnyx")
 
         self.assertEqual(match_target_country(us)[1].priority, 5)
         self.assertEqual(match_target_country(se)[1].priority, 4)
+        self.assertEqual(match_target_country(au)[1].priority, 4)
+        self.assertEqual(match_target_country(br)[1].priority, 3)
         self.assertIsNone(match_target_country(pr))
-        self.assertIsNone(match_target_country(au))
+        self.assertIsNone(match_target_country(il))
 
     def test_ntfy_payload_exact_schema(self):
         now = datetime(2026, 12, 2, 4, 20, 4, tzinfo=timezone.utc)
