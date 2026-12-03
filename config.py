@@ -70,6 +70,18 @@ MONITORED_ROUTES = [
     ("brazil",         "/temporary-numbers/brazil",         False),
 ]
 
+# Door 1: Drop-window-only staggered locale mirrors (never run in off-hour single/seed sweeps)
+DROP_WINDOW_MIRROR_ROUTES = [
+    ("fr-main", "/fr/temporary-numbers",               True),
+    ("pt-us",   "/pt/temporary-numbers/united-states", True),
+]
+MIRROR_ROUTE_KEYS = frozenset(key for key, _, _ in DROP_WINDOW_MIRROR_ROUTES)
+MIRROR_PAIR_ANCHORS = {
+    "fr-main": "main",
+    "pt-us": "united-states",
+}
+MIRROR_STAGGER_OFFSET_SEC = 30.0
+
 RSC_HEADERS = {
     "RSC": "1",
     "Accept": "*/*",
@@ -96,8 +108,31 @@ ROUTE_PRIORITY_ORDER = (
     "united-kingdom",
     "australia",
     "main",
+    "pt-us",
+    "fr-main",
     "finland",
     "poland",
     "netherlands",
     "brazil",
 )
+
+# Door 4: Strike-window Paid-Storefront Diff -> Uncached /api/sms-receiver/{digits}/sms Oracle
+# Priority-ordered empirically verified uncached non-US paid storefronts
+PAID_ORACLE_COUNTRIES: Tuple[Tuple[str, str, str], ...] = (
+    ("united-kingdom", "GB", "/virtual-phone-number/united-kingdom"),
+    ("canada",         "CA", "/virtual-phone-number/canada"),
+    ("finland",        "FI", "/virtual-phone-number/finland"),
+    ("australia",      "AU", "/virtual-phone-number/australia"),
+    ("poland",         "PL", "/virtual-phone-number/poland"),
+    ("netherlands",    "NL", "/virtual-phone-number/netherlands"),
+    ("brazil",         "BR", "/virtual-phone-number/brazil"),
+)
+PAID_ORACLE_BASELINE_MAX_SEC = 195           # :03:15 — latest second of drop hour to start baseline
+PAID_ORACLE_START_SEC = 205                  # :03:25 — start strike window after even late :03:22 drops
+PAID_ORACLE_END_SEC = 450                    # :07:30 — tight 4-minute strike window
+PAID_ORACLE_POLL_INTERVAL_SEC = 42.0         # gentle ~42s cadence inside strike window
+PAID_ORACLE_REQUEST_PAUSE_SEC = 0.85         # gentle spacing between storefront/oracle calls
+PAID_ORACLE_MAX_PROBES_PER_COUNTRY_PASS = 3  # fair per-country cap so busy markets never starve others
+PAID_ORACLE_MAX_PROBES_PER_PASS = 21         # hard cap per strike pass across all 7 countries
+PAID_ORACLE_MAX_PROBES_PER_WINDOW = 60       # hard cap per drop window
+PAID_ORACLE_MAX_SMS_TOTAL = 25               # freshness gate: reject busy/stale lines (>25 SMS)

@@ -19,23 +19,29 @@ import concurrent.futures
 import json
 import math
 import os
+import queue
 import random
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from config import (
     BASE_URL,
     DROP_UTC_HOURS,
+    DROP_WINDOW_MIRROR_ROUTES,
     FAILURE_ALERT_THRESHOLD,
     MAX_ALERT_AGE_HOURS,
     MAX_ALERTS_PER_SWEEP,
+    MIRROR_PAIR_ANCHORS,
+    MIRROR_ROUTE_KEYS,
+    MIRROR_STAGGER_OFFSET_SEC,
     MONITORED_ROUTES,
     NTFY_ENDPOINT,
     ROUTE_PRIORITY_ORDER,
@@ -45,6 +51,12 @@ from config import (
     TARGET_BY_CODE,
     TARGET_COUNTRIES,
     CountryConfig,
+)
+from paid_oracle import (
+    OracleHit,
+    PaidOracleWatcher,
+    extract_country_prefixes,
+    format_friendly_from_digits,
 )
 
 # ---------------------------------------------------------------------------
@@ -397,18 +409,29 @@ def build_number_alert_payload(
     cfg: CountryConfig,
     now_utc: Optional[datetime] = None,
     is_test: bool = False,
+    custom_message: Optional[str] = None,
 ) -> Dict[str, Any]:
     freshness, _ = format_freshness(num.created_at, now_utc)
     pkt_time = format_pkt_time(num.created_at)
     national_digits = extract_national_digits(num.phone_number, cfg.dial_code)
-    e164 = f"+{re.sub(r'[^0-9]', '', num.phone_number)}"
+    digits_only = re.sub(r"[^0-9]", "", num.phone_number)
+    e164 = f"+{digits_only}"
     prefix = "[TEST] " if is_test else ""
-    url = num.deep_link
+
+    # Always resolve canonical English slug so locale mirrors never leak /fr/ or /pt/ URLs
+    if num.slug in TARGET_COUNTRIES:
+        canonical_slug = num.slug
+    elif num.country_code in TARGET_BY_CODE:
+        canonical_slug = TARGET_BY_CODE[num.country_code][0]
+    else:
+        canonical_slug = num.slug
+    url = f"{BASE_URL}/temporary-numbers/{canonical_slug}/{digits_only}"
+    message = custom_message if custom_message is not None else f"{cfg.name} \u2022 Added {freshness} ({pkt_time} PKT)"
 
     return {
         "topic": topic,
         "title": f"{prefix}{cfg.flag_emoji} {num.friendly_phone_number}",
-        "message": f"{cfg.name} \u2022 Added {freshness} ({pkt_time} PKT)",
+        "message": message,
         "priority": cfg.priority,
         "click": url,
         "actions": [
@@ -921,6 +944,135 @@ def stream_route_alerts(
     return newly_seen_count, alerts_sent
 
 
+def drain_oracle_hits(
+    hit_queue: "queue.Queue[OracleHit]",
+    state: Dict[str, Any],
+    state_path: Path,
+    topic: str,
+    dry_run: bool = False,
+    remaining_alert_budget: int = MAX_ALERTS_PER_SWEEP,
+    now_utc_override: Optional[datetime] = None,
+    first_hit: Optional[OracleHit] = None,
+    recorded_phones: Optional[set[str]] = None,
+) -> Tuple[int, int]:
+    """Drain queued Door 4 OracleHits on the main thread, alert immediately, and persist to state['seen'].
+
+    Writes the exact canonical pure-digits key used by RSC sweeps so later RSC appearances
+    emit 0 duplicate alerts and prune_seen() never evicts fresh Door 4 hits.
+    Returns: (newly_seen_count, alerts_sent_count)
+    """
+    hits: List[OracleHit] = []
+    if first_hit is not None:
+        hits.append(first_hit)
+    while True:
+        try:
+            hits.append(hit_queue.get_nowait())
+        except queue.Empty:
+            break
+    if not hits:
+        return 0, 0
+
+    seen: Dict[str, str] = state["seen"]
+    now_utc = now_utc_override or datetime.now(timezone.utc)
+    budget = max(0, int(remaining_alert_budget))
+    newly_seen = 0
+    alerts_sent = 0
+
+    for hit in hits:
+        canonical_digits = re.sub(r"\D+", "", hit.phone_digits)
+        if not canonical_digits:
+            continue
+        if hit.country_slug in TARGET_COUNTRIES:
+            canonical_slug = hit.country_slug
+            cfg = TARGET_COUNTRIES[canonical_slug]
+        elif hit.country_code.upper() in TARGET_BY_CODE:
+            canonical_slug, cfg = TARGET_BY_CODE[hit.country_code.upper()]
+        else:
+            continue
+
+        if canonical_digits in seen:
+            continue
+
+        seen[canonical_digits] = hit.detected_at_utc
+        newly_seen += 1
+        if recorded_phones is not None:
+            recorded_phones.add(canonical_digits)
+
+        if alerts_sent < budget:
+            friendly = format_friendly_from_digits(canonical_digits, cfg.dial_code)
+            num = PhoneNumber(
+                phone_number=canonical_digits,
+                country_code=cfg.code,
+                slug=canonical_slug,
+                created_at=hit.detected_at_utc,
+                friendly_phone_number=friendly,
+                provider="live_oracle",
+                source_route="door4-oracle",
+            )
+            if hit.sms_total == 0:
+                msg = f"{cfg.name} \u2022 \U0001f7e2 Virgin (0 SMS) \u2022 Live Oracle"
+            else:
+                msg = f"{cfg.name} \u2022 \U0001f7e2 Fresh ({hit.sms_total} SMS) \u2022 Live Oracle"
+            payload = build_number_alert_payload(
+                topic,
+                num,
+                cfg,
+                now_utc=now_utc,
+                is_test=False,
+                custom_message=msg,
+            )
+            log(f"NEW ALLOWLISTED DROP DETECTED (Door 4 Live Oracle [{canonical_slug}]): {friendly} ({hit.sms_total} SMS)")
+            send_ntfy(payload, dry_run=dry_run)
+            alerts_sent += 1
+        else:
+            log(
+                f"WARN: Shared alert cap reached; recorded Door 4 hit +{canonical_digits} ({canonical_slug}) silently."
+            )
+
+    if newly_seen > 0:
+        state["lastSuccessAt"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not dry_run:
+            save_state(state_path, state)
+
+    return newly_seen, alerts_sent
+
+
+def wait_with_oracle_drain(
+    hit_queue: "queue.Queue[OracleHit]",
+    wait_seconds: float,
+    on_hit: Callable[[OracleHit], None],
+) -> None:
+    """Sleep up to `wait_seconds`, waking within <50ms whenever a Door 4 OracleHit arrives."""
+    if wait_seconds <= 0:
+        return
+    end_mono = time.monotonic() + float(wait_seconds)
+    while True:
+        rem = end_mono - time.monotonic()
+        if rem <= 0.0:
+            break
+        try:
+            hit = hit_queue.get(timeout=rem)
+        except queue.Empty:
+            break
+        on_hit(hit)
+
+
+def compute_mirror_initial_schedule(
+    english_schedule: Dict[str, float],
+    now_ts: float,
+) -> Dict[str, float]:
+    """Schedule Door 1 locale mirrors staggered +/-30s out-of-phase with their anchor English routes."""
+    mirror_sched: Dict[str, float] = {}
+    for m_key, _, _ in DROP_WINDOW_MIRROR_ROUTES:
+        anchor = MIRROR_PAIR_ANCHORS.get(m_key, "main")
+        anchor_ts = english_schedule.get(anchor, now_ts + 60.0)
+        if (anchor_ts - now_ts) > (MIRROR_STAGGER_OFFSET_SEC + 10.0):
+            mirror_sched[m_key] = anchor_ts - MIRROR_STAGGER_OFFSET_SEC
+        else:
+            mirror_sched[m_key] = anchor_ts + MIRROR_STAGGER_OFFSET_SEC
+    return mirror_sched
+
+
 def process_results(
     results: List[FetchResult],
     state: Dict[str, Any],
@@ -934,6 +1086,7 @@ def process_results(
     already_streamed_routes: Optional[set[str]] = None,
     streamed_new_count: int = 0,
     cycle_alerts_already_sent: int = 0,
+    non_fatal_routes: Optional[FrozenSet[str]] = MIRROR_ROUTE_KEYS,
 ) -> Tuple[bool, Dict[str, PhoneNumber]]:
     """Process one batch of FetchResults, send alerts, update state when needed.
 
@@ -956,6 +1109,12 @@ def process_results(
     state_dirty = streamed_new_count > 0
 
     if not ok_results:
+        # Auxiliary locale mirrors (Door 1) are strictly non-fatal: never increment consecutiveFailures
+        if results and non_fatal_routes and all(r.route_key in non_fatal_routes for r in results):
+            failed_keys = ", ".join(r.route_key for r in results)
+            log(f"WARN: Auxiliary mirror route(s) failed ({failed_keys}); ignoring without failure penalty.")
+            return state_dirty, {}
+
         state["consecutiveFailures"] = int(state.get("consecutiveFailures", 0)) + 1
         sample = results[0] if results else None
         status_info = f"HTTP {sample.status} (cf-mitigated={sample.cf_mitigated}, tier={sample.tier})" if sample else "no routes"
@@ -1266,8 +1425,15 @@ def run_drop_window(
     dry_run: bool = False,
     send_test: bool = False,
     allow_ip_handoff: bool = False,
+    enable_paid_oracle: bool = True,
+    oracle_watcher_factory: Optional[Callable[..., Any]] = None,
 ) -> Tuple[bool, int]:
     """Run ISR-expiry-locked polling loop for `duration_minutes` (clamped 1..42).
+
+    Includes:
+    - All 9 English MONITORED_ROUTES (priority-ordered, per-route streaming)
+    - Door 1: 2 drop-window-only staggered locale mirrors (fr-main, pt-us)
+    - Door 4: Isolated background PaidOracleWatcher with <50ms event-driven wake-up
 
     Returns: (retry_needed, remaining_minutes)
     """
@@ -1276,8 +1442,51 @@ def run_drop_window(
     deadline = start_ts + (clamped_duration * 60.0)
     log(
         f"Starting drop-window loop for {clamped_duration:.1f} min across "
-        f"{len(MONITORED_ROUTES)} routes (allow_ip_handoff={allow_ip_handoff})..."
+        f"{len(MONITORED_ROUTES)} English + {len(DROP_WINDOW_MIRROR_ROUTES)} mirror routes "
+        f"(allow_ip_handoff={allow_ip_handoff}, door4_oracle={enable_paid_oracle})..."
     )
+
+    # Door 4: Isolated background strike-window Paid-Diff -> Live Oracle thread
+    hit_queue: "queue.Queue[OracleHit]" = queue.Queue()
+    oracle_stop = threading.Event()
+    oracle_watcher: Optional[Any] = None
+    oracle_live_phones: set[str] = set()
+    oracle_alerts_this_window = [0]
+
+    if enable_paid_oracle and len(state["seen"]) > 0:
+        initial_seen = frozenset(re.sub(r"\D+", "", str(k)) for k in state["seen"].keys())
+        prefixes = extract_country_prefixes(state["seen"])
+        if oracle_watcher_factory is not None:
+            oracle_watcher = oracle_watcher_factory(
+                initial_seen_digits=initial_seen,
+                country_prefixes=prefixes,
+                hit_queue=hit_queue,
+                stop_event=oracle_stop,
+            )
+        else:
+            oracle_watcher = PaidOracleWatcher(
+                initial_seen_digits=initial_seen,
+                country_prefixes=prefixes,
+                hit_queue=hit_queue,
+                stop_event=oracle_stop,
+                log_fn=log,
+            )
+        oracle_watcher.start()
+
+    def _drain_oracle(first_hit: Optional[OracleHit] = None, cycle_budget_used: int = 0) -> int:
+        rem_budget = max(0, MAX_ALERTS_PER_SWEEP - max(cycle_budget_used, oracle_alerts_this_window[0]))
+        _, n_sent = drain_oracle_hits(
+            hit_queue,
+            state,
+            state_path,
+            topic,
+            dry_run=dry_run,
+            remaining_alert_budget=rem_budget,
+            first_hit=first_hit,
+            recorded_phones=oracle_live_phones,
+        )
+        oracle_alerts_this_window[0] += n_sent
+        return n_sent
 
     def _make_cycle_streamer() -> Tuple[Callable[[FetchResult], None], Dict[str, Any]]:
         tracker: Dict[str, Any] = {
@@ -1304,139 +1513,42 @@ def run_drop_window(
 
         return _on_res, tracker
 
-    # Initial full sweep (with immediate per-route streaming once seeded)
-    init_cb, init_tracker = _make_cycle_streamer()
-    results = run_parallel_sweep(fetcher, MONITORED_ROUTES, on_route_result=init_cb)
+    try:
+        # Initial full sweep across the 9 English routes (0ms blocking from Door 4)
+        init_cb, init_tracker = _make_cycle_streamer()
+        results = run_parallel_sweep(fetcher, MONITORED_ROUTES, on_route_result=init_cb)
+        _drain_oracle(cycle_budget_used=init_tracker["alerts_sent"])
 
-    # Track latest live phone set per route so partial cycles NEVER prune other routes' live numbers
-    live_phones_by_route: Dict[str, set[str]] = {}
-    for r in results:
-        if r.ok:
-            live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
+        # Track latest live phone set per English route so partial/mirror failures NEVER skew allow_prune
+        english_live_by_route: Dict[str, set[str]] = {}
+        for r in results:
+            if r.ok and r.route_key not in MIRROR_ROUTE_KEYS:
+                english_live_by_route[r.route_key] = {n.phone_number for n in r.numbers}
 
-    if allow_ip_handoff and is_burned_ip(results):
-        ok_only = [r for r in results if r.ok]
-        if ok_only:
-            process_results(
-                ok_only,
-                state,
-                state_path,
-                topic,
-                fetcher.active_tier,
-                dry_run=dry_run,
-                allow_prune=False,
-                already_streamed_routes=init_tracker["streamed_keys"],
-                streamed_new_count=init_tracker["new_count"],
-                cycle_alerts_already_sent=init_tracker["alerts_sent"],
-            )
-        rem_min = compute_remaining_minutes(deadline - time.time(), "drop-window")
-        log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
-        write_github_output(True, rem_min)
-        return True, rem_min
+        if allow_ip_handoff and is_burned_ip(results):
+            ok_only = [r for r in results if r.ok]
+            if ok_only:
+                process_results(
+                    ok_only,
+                    state,
+                    state_path,
+                    topic,
+                    fetcher.active_tier,
+                    dry_run=dry_run,
+                    allow_prune=False,
+                    already_streamed_routes=init_tracker["streamed_keys"],
+                    streamed_new_count=init_tracker["new_count"],
+                    cycle_alerts_already_sent=init_tracker["alerts_sent"],
+                )
+            rem_min = compute_remaining_minutes(deadline - time.time(), "drop-window")
+            log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
+            write_github_output(True, rem_min)
+            return True, rem_min
 
-    all_live = set().union(*live_phones_by_route.values()) if live_phones_by_route else set()
-    all_routes_known = len(live_phones_by_route) == len(MONITORED_ROUTES)
-    _, merged = process_results(
-        results,
-        state,
-        state_path,
-        topic,
-        fetcher.active_tier,
-        dry_run=dry_run,
-        active_phones=all_live,
-        allow_prune=all_routes_known,
-        already_streamed_routes=init_tracker["streamed_keys"],
-        streamed_new_count=init_tracker["new_count"],
-        cycle_alerts_already_sent=init_tracker["alerts_sent"],
-    )
-
-    if send_test and merged:
-        send_live_test_alert(merged, topic, dry_run=dry_run)
-
-    now_ts = time.time()
-    by_key = {r.route_key: r for r in results}
-    schedule: Dict[str, float] = {}
-    for key, _, is_core in MONITORED_ROUTES:
-        res = by_key.get(key)
-        schedule[key] = compute_next_poll_ts(res, is_core, now_ts) if res else now_ts + 60.0
-
-    route_lookup = {key: (path, is_core) for key, path, is_core in MONITORED_ROUTES}
-
-    cycle = 1
-    consecutive_burned_sweeps = 0
-    while time.time() < deadline:
-        now_ts = time.time()
-        next_due = min(schedule.values())
-        sleep_sec = next_due - now_ts
-        if sleep_sec > 0:
-            remaining = deadline - now_ts
-            if remaining <= 2.0:
-                break
-            time.sleep(min(sleep_sec, remaining))
-
-        now_ts = time.time()
-        if now_ts >= deadline:
-            break
-
-        # Gather all routes due within the next 3 seconds to batch cleanly
-        due_routes = [
-            (key, route_lookup[key][0], route_lookup[key][1])
-            for key, ts in schedule.items()
-            if ts <= now_ts + 3.0
-        ]
-        if not due_routes:
-            continue
-
-        cycle += 1
-        cycle_cb, cycle_tracker = _make_cycle_streamer()
-        cycle_results = run_parallel_sweep(fetcher, due_routes, on_route_result=cycle_cb)
-        for r in cycle_results:
-            if r.ok:
-                live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
-
-        if allow_ip_handoff:
-            cycle_results = _ensure_both_critical_checked(fetcher, cycle_results, route_lookup)
-            for r in cycle_results:
-                if r.ok:
-                    live_phones_by_route[r.route_key] = {n.phone_number for n in r.numbers}
-            if is_burned_ip(cycle_results):
-                consecutive_burned_sweeps += 1
-                ok_only = [r for r in cycle_results if r.ok]
-                if ok_only:
-                    process_results(
-                        ok_only,
-                        state,
-                        state_path,
-                        topic,
-                        fetcher.active_tier,
-                        dry_run=dry_run,
-                        allow_prune=False,
-                        already_streamed_routes=cycle_tracker["streamed_keys"],
-                        streamed_new_count=cycle_tracker["new_count"],
-                        cycle_alerts_already_sent=cycle_tracker["alerts_sent"],
-                    )
-                rem_sec = deadline - time.time()
-                if consecutive_burned_sweeps >= 2 and rem_sec >= 180.0:
-                    rem_min = compute_remaining_minutes(rem_sec, "drop-window")
-                    log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
-                    write_github_output(True, rem_min)
-                    return True, rem_min
-                # Re-check both critical routes quickly to confirm burn on next sweep
-                post_ts = time.time()
-                for ck in CRITICAL_ROUTES:
-                    schedule[ck] = post_ts + 15.0
-                for res in cycle_results:
-                    if res.route_key not in CRITICAL_ROUTES:
-                        _, is_core = route_lookup[res.route_key]
-                        schedule[res.route_key] = compute_next_poll_ts(res, is_core, post_ts)
-                continue
-            consecutive_burned_sweeps = 0
-
-        # Pass cumulative live set across all routes so partial cycles never evict live numbers
-        all_live = set().union(*live_phones_by_route.values()) if live_phones_by_route else set()
-        all_routes_known = len(live_phones_by_route) == len(MONITORED_ROUTES)
-        process_results(
-            cycle_results,
+        all_live = (set().union(*english_live_by_route.values()) if english_live_by_route else set()) | oracle_live_phones
+        all_routes_known = len(english_live_by_route) == len(MONITORED_ROUTES)
+        _, merged = process_results(
+            results,
             state,
             state_path,
             topic,
@@ -1444,20 +1556,140 @@ def run_drop_window(
             dry_run=dry_run,
             active_phones=all_live,
             allow_prune=all_routes_known,
-            already_streamed_routes=cycle_tracker["streamed_keys"],
-            streamed_new_count=cycle_tracker["new_count"],
-            cycle_alerts_already_sent=cycle_tracker["alerts_sent"],
+            already_streamed_routes=init_tracker["streamed_keys"],
+            streamed_new_count=init_tracker["new_count"],
+            cycle_alerts_already_sent=init_tracker["alerts_sent"],
         )
 
-        post_ts = time.time()
-        for res in cycle_results:
-            _, is_core = route_lookup[res.route_key]
-            schedule[res.route_key] = compute_next_poll_ts(res, is_core, post_ts)
+        if send_test and merged:
+            send_live_test_alert(merged, topic, dry_run=dry_run)
 
-    elapsed_min = (time.time() - start_ts) / 60.0
-    log(f"Drop-window loop completed cleanly after {elapsed_min:.1f} min ({cycle} cycles).")
-    write_github_output(False, 0)
-    return False, 0
+        now_ts = time.time()
+        by_key = {r.route_key: r for r in results}
+        schedule: Dict[str, float] = {}
+        for key, _, is_core in MONITORED_ROUTES:
+            res = by_key.get(key)
+            schedule[key] = compute_next_poll_ts(res, is_core, now_ts) if res else now_ts + 60.0
+
+        # Door 1: Initialize staggered +30s schedule for fr-main and pt-us mirrors
+        schedule.update(compute_mirror_initial_schedule(schedule, now_ts))
+
+        all_drop_routes = list(MONITORED_ROUTES) + list(DROP_WINDOW_MIRROR_ROUTES)
+        route_lookup = {key: (path, is_core) for key, path, is_core in all_drop_routes}
+
+        cycle = 1
+        consecutive_burned_sweeps = 0
+        while time.time() < deadline:
+            _drain_oracle()
+            now_ts = time.time()
+            next_due = min(schedule.values())
+            sleep_sec = next_due - now_ts
+            if sleep_sec > 0:
+                remaining = deadline - now_ts
+                if remaining <= 2.0:
+                    break
+                wait_with_oracle_drain(
+                    hit_queue,
+                    min(sleep_sec, remaining),
+                    on_hit=lambda hit: _drain_oracle(first_hit=hit),
+                )
+
+            now_ts = time.time()
+            if now_ts >= deadline:
+                break
+
+            # Gather all routes due within the next 3 seconds to batch cleanly
+            due_routes = [
+                (key, route_lookup[key][0], route_lookup[key][1])
+                for key, ts in schedule.items()
+                if ts <= now_ts + 3.0
+            ]
+            if not due_routes:
+                continue
+
+            cycle += 1
+            cycle_cb, cycle_tracker = _make_cycle_streamer()
+            cycle_results = run_parallel_sweep(fetcher, due_routes, on_route_result=cycle_cb)
+            _drain_oracle(cycle_budget_used=cycle_tracker["alerts_sent"])
+
+            for r in cycle_results:
+                if r.ok and r.route_key not in MIRROR_ROUTE_KEYS:
+                    english_live_by_route[r.route_key] = {n.phone_number for n in r.numbers}
+
+            if allow_ip_handoff:
+                # Only evaluate IP handoff on English critical routes (never on mirror failures)
+                english_cycle = [r for r in cycle_results if r.route_key not in MIRROR_ROUTE_KEYS]
+                if english_cycle:
+                    checked_english = _ensure_both_critical_checked(fetcher, english_cycle, route_lookup)
+                    extra = [r for r in checked_english if r not in english_cycle]
+                    if extra:
+                        cycle_results = cycle_results + extra
+                        for r in extra:
+                            if r.ok and r.route_key not in MIRROR_ROUTE_KEYS:
+                                english_live_by_route[r.route_key] = {n.phone_number for n in r.numbers}
+                    if is_burned_ip(checked_english):
+                        consecutive_burned_sweeps += 1
+                        ok_only = [r for r in cycle_results if r.ok]
+                        if ok_only:
+                            process_results(
+                                ok_only,
+                                state,
+                                state_path,
+                                topic,
+                                fetcher.active_tier,
+                                dry_run=dry_run,
+                                allow_prune=False,
+                                already_streamed_routes=cycle_tracker["streamed_keys"],
+                                streamed_new_count=cycle_tracker["new_count"],
+                                cycle_alerts_already_sent=cycle_tracker["alerts_sent"],
+                            )
+                        rem_sec = deadline - time.time()
+                        if consecutive_burned_sweeps >= 2 and rem_sec >= 180.0:
+                            rem_min = compute_remaining_minutes(rem_sec, "drop-window")
+                            log(f"Runner IP challenged (403); handing off to fresh runner IP (remaining: {rem_min}m).")
+                            write_github_output(True, rem_min)
+                            return True, rem_min
+                        post_ts = time.time()
+                        for ck in CRITICAL_ROUTES:
+                            schedule[ck] = post_ts + 15.0
+                        for res in cycle_results:
+                            if res.route_key not in CRITICAL_ROUTES:
+                                _, is_core = route_lookup[res.route_key]
+                                schedule[res.route_key] = compute_next_poll_ts(res, is_core, post_ts)
+                        continue
+                    consecutive_burned_sweeps = 0
+
+            # Pass cumulative English live set + Door 4 oracle phones so prune_seen never evicts live/fresh hits
+            all_live = (set().union(*english_live_by_route.values()) if english_live_by_route else set()) | oracle_live_phones
+            all_routes_known = len(english_live_by_route) == len(MONITORED_ROUTES)
+            process_results(
+                cycle_results,
+                state,
+                state_path,
+                topic,
+                fetcher.active_tier,
+                dry_run=dry_run,
+                active_phones=all_live,
+                allow_prune=all_routes_known,
+                already_streamed_routes=cycle_tracker["streamed_keys"],
+                streamed_new_count=cycle_tracker["new_count"],
+                cycle_alerts_already_sent=cycle_tracker["alerts_sent"],
+            )
+
+            post_ts = time.time()
+            for res in cycle_results:
+                _, is_core = route_lookup[res.route_key]
+                schedule[res.route_key] = compute_next_poll_ts(res, is_core, post_ts)
+
+        elapsed_min = (time.time() - start_ts) / 60.0
+        log(f"Drop-window loop completed cleanly after {elapsed_min:.1f} min ({cycle} cycles).")
+        write_github_output(False, 0)
+        return False, 0
+    finally:
+        oracle_stop.set()
+        if oracle_watcher is not None:
+            oracle_watcher.join(timeout=3.0)
+        _drain_oracle()
 
 
 def run_daemon(

@@ -430,6 +430,8 @@ class TestEsimMonitor(unittest.TestCase):
             ("poland", "/temporary-numbers/poland", False),
             ("netherlands", "/temporary-numbers/netherlands", False),
             ("finland", "/temporary-numbers/finland", False),
+            ("fr-main", "/fr/temporary-numbers", True),
+            ("pt-us", "/pt/temporary-numbers/united-states", True),
             ("main", "/temporary-numbers", True),
             ("australia", "/temporary-numbers/australia", False),
             ("united-kingdom", "/temporary-numbers/united-kingdom", False),
@@ -439,8 +441,8 @@ class TestEsimMonitor(unittest.TestCase):
         ordered = sort_routes_by_priority(shuffled)
         ordered_keys = [r[0] for r in ordered]
         self.assertEqual(tuple(ordered_keys), ROUTE_PRIORITY_ORDER)
-        # First 5 must be US, CA, GB, AU, main ahead of EU/BR secondary routes
-        self.assertEqual(ordered_keys[:5], ["united-states", "canada", "united-kingdom", "australia", "main"])
+        # First 5 must be core EN routes; pt-us & fr-main immediately follow ahead of secondary EU/BR
+        self.assertEqual(ordered_keys[:7], ["united-states", "canada", "united-kingdom", "australia", "main", "pt-us", "fr-main"])
         # Unknown route sorts cleanly at the tail
         self.assertEqual(
             [r[0] for r in sort_routes_by_priority([("sweden", "/s", False), ("united-states", "/us", True)])],

@@ -5,7 +5,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 
-Zero-cost (`$0/month`), sub-minute serverless monitor for `esimplus.me` temporary phone number rotations powered by a decoupled Cloudflare Workers scheduler, a 3-runner GitHub Actions fresh-IP Python relay, Next.js App Router RSC Flight parsing, and `ntfy.sh` mobile push notifications.
+Zero-cost (`$0/month`), sub-minute serverless monitor for `esimplus.me` temporary phone number rotations powered by a decoupled Cloudflare Workers scheduler, a 3-runner GitHub Actions fresh-IP Python relay, Next.js App Router RSC Flight parsing, a strike-window live JSON oracle (`paid_oracle.py`), staggered localized ISR mirrors, and `ntfy.sh` mobile push notifications.
 
 ---
 
@@ -14,9 +14,10 @@ Zero-cost (`$0/month`), sub-minute serverless monitor for `esimplus.me` temporar
 ```mermaid
 flowchart LR
     CF["Cloudflare Worker<br/>esim-cf-trigger<br/>(00:02–20:02 UTC Drop Cron + 5h Watchdog)"] -->|"0-jitter workflow_dispatch"| Relay["GitHub Actions 3-Runner Fresh-IP Relay<br/>(concurrency: esim-monitor)"]
-    Relay --> Engine["monitor.py<br/>(3-Tier Fetcher + ISR Double-Tap + 4 Anti-Spam Shields)"]
-    Engine --> Routes["9 Active RSC Routes<br/>(main + US, CA, GB, AU, PL, FI, NL, BR)"]
-    Engine --> State["state/seen.json<br/>(60-day live-safe pruning)"]
+    Relay --> Engine["monitor.py<br/>(3-Tier Fetcher + Priority Streaming + 4 Anti-Spam Shields)"]
+    Engine --> Routes["9 English RSC Routes + 2 Staggered Drop-Window Mirrors<br/>(main, US, CA, GB, AU, PL, FI, NL, BR + fr-main, pt-us)"]
+    Engine --> Oracle["paid_oracle.py (Door 4 Fast-Lane)<br/>(:03:25–:07:30 UTC Paid-Diff -> Uncached Live Oracle)"]
+    Engine --> State["state/seen.json<br/>(60-day live-safe pruning, 0-dup canonical keys)"]
     State -.->|"GET /health & 5h Watchdog"| CF
     Engine -->|"PKT Alert + 3 Action Buttons"| Ntfy["ntfy.sh Mobile Push"]
     CF -.->|"Watchdog / Dispatch Alerts"| Ntfy
@@ -24,9 +25,13 @@ flowchart LR
 
 ---
 
-## Monitored Routes & Freshness Architecture
+## Monitored Routes, Fast-Lane Oracle & Freshness Architecture
 
-`esimplus-alert-bot` fetches raw Next.js RSC Flight payloads (`?_rsc`, ~194 KB vs. 444 KB HTML) across **9 active routes**, capturing all live lines—including the featured `#1` US number omitted from the HTML card grid—plus exact UTC `createdAt` and origin `renderedAt` timestamps.
+`esimplus-alert-bot` combines **three live-verified detection layers** inside every 4-hour drop window (`00/04/08/12/16/20 UTC`) while keeping off-hour safety sweeps lightweight on the 9 core English routes:
+
+1. **9 Core English RSC Routes (`?_rsc`, ~174–195 KB vs. 444 KB HTML):** Priority-ordered parallel streaming (`united-states`, `canada`, `united-kingdom`, `australia`, `main` ahead of secondary EU/BR routes), capturing all live lines—including the featured `#1` US number omitted from the HTML card grid—plus exact UTC `createdAt` and origin `renderedAt` timestamps.
+2. **Door 4 Strike-Window Paid-Diff → Uncached Live Oracle (`paid_oracle.py`):** Runs in an isolated daemon thread with dedicated Chrome HTTP/2 sessions during `:02:00–:07:30 UTC` drop hours. Captures a fast parallel pre-drop baseline across 7 uncached non-US storefronts (`GB, CA, FI, AU, PL, NL, BR`), holds until `:03:25 UTC`, and diffs vanished DIDs against the uncached `/api/sms-receiver/{digits}/sms?perPage=1` JSON oracle with prefix-affinity sorting, fair per-country caps (`3`/country/pass, `21`/pass, `60`/window), `sms_total <= 25` freshness filtering, `< 50 ms` event-driven main-thread wake-up, and an automatic `403`/`429` circuit breaker.
+3. **Door 1 Staggered Drop-Window Locale Mirrors (`fr-main`, `pt-us`):** Polls `/fr/temporary-numbers?_rsc` and `/pt/temporary-numbers/united-states?_rsc` staggered `±30s` out of phase with English `main`/`united-states` (strictly non-fatal, canonical English inbox URLs, shared deduplication).
 
 | Priority (`ntfy`) | Countries | Status |
 | :---: | :--- | :--- |
@@ -75,10 +80,12 @@ esimplus-alert-bot/
 ├── state/
 │   └── seen.json                       # Deduplication store (public phone metadata only)
 ├── tests/
-│   ├── test_cf_trigger.mjs             # Node.js 22+ native unit tests for cf-trigger Worker
-│   └── test_parser.py                  # Python unit tests for RSC parser, filtering, and redaction
-├── config.py                           # Country allowlist, priorities, dial codes, and 9 routes
-├── monitor.py                          # 3-tier fetcher, ISR scheduler, and ntfy.sh dispatcher
+│   ├── test_cf_trigger.mjs             # Node.js 22+ native unit tests for cf-trigger Worker (9 tests)
+│   ├── test_fastlane.py                # Unit & regression tests for Door 4 Oracle & Door 1 Mirrors (8 tests)
+│   └── test_parser.py                  # Python unit tests for RSC parser, streaming & shields (21 tests)
+├── config.py                           # Country allowlist, priorities, 9 EN + 2 mirror routes & Door 4 config
+├── monitor.py                          # 3-tier fetcher, ISR scheduler, event-driven wake-up & ntfy dispatcher
+├── paid_oracle.py                      # Isolated Door 4 strike-window paid-diff -> live JSON oracle watcher
 ├── requirements.txt                    # Minimal Python dependency (curl_cffi)
 ├── .env.example                        # Local environment variable template
 └── LICENSE                             # MIT License
