@@ -475,7 +475,7 @@
     "358414007726": "2026-12-15T08:03:15.000000Z",
     "13082670421": "2026-12-15T08:03:12.000000Z"
   },
-  "consecutiveFailures": 0,
+  "consecutiveFailures": 1,
   "alertedDown": false,
   "lastSuccessAt": "2026-12-15T08:21:11Z",
   "lastRenderedAt": 1797322867071,
