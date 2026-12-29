@@ -685,10 +685,10 @@
     "17652170010": "2026-12-29T04:02:31.000000Z",
     "19393829842": "2026-12-29T04:02:34.000000Z"
   },
-  "consecutiveFailures": 1,
+  "consecutiveFailures": 0,
   "alertedDown": false,
-  "lastSuccessAt": "2026-12-29T04:43:33Z",
-  "lastRenderedAt": 1798519410515,
+  "lastSuccessAt": "2026-12-29T06:25:54Z",
+  "lastRenderedAt": 1798525550981,
   "newestUS": "+1 765-217-0010",
   "newestUSCreatedAt": "2026-12-29T04:02:31.000000Z"
 }
