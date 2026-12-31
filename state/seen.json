@@ -718,7 +718,7 @@
     "19398881334": "2026-12-31T12:02:23.000000Z",
     "18149300113": "2026-12-31T12:02:21.000000Z"
   },
-  "consecutiveFailures": 0,
+  "consecutiveFailures": 1,
   "alertedDown": false,
   "lastSuccessAt": "2026-12-31T12:42:31Z",
   "lastRenderedAt": 1798720948023,
